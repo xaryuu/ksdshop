@@ -1045,12 +1045,12 @@
     try {
       const all = (await TCGdex.search(q)).filter(c => c.image);
       if (seq !== reqSeq || !$('#reqResults')) return;
-      const shown = all.slice(0, 30);
+      const shown = all.slice(0, 500); // the box scrolls and pictures load lazily, so show every match
       reqHits = new Map(shown.map(c => [c.id, c]));
-      box.innerHTML = shown.length ? `<div class="req-grid">${shown.map(c => `
+      box.innerHTML = shown.length ? `${all.length > 1 ? `<p class="muted req-msg req-count">${shown.length < all.length ? `Showing ${shown.length} of ${all.length}` : `${all.length} cards found`} · scroll to see them all</p>` : ''}<div class="req-grid">${shown.map(c => `
           <button type="button" class="req-hit" data-action="req-pick" data-tcg="${esc(c.id)}" title="${esc(c.name)} — ${esc(c.setName)} #${esc(c.localId)}">
             <img src="${esc(tcgLow(c.image))}" alt="" loading="lazy"><strong>${esc(c.name)}</strong><small>${esc(c.setName)} · ${esc(c.localId)}</small></button>`).join('')}</div>
-          ${all.length > shown.length ? `<p class="muted req-msg">Showing ${shown.length} of ${all.length}. Add the set name to narrow it down, e.g. “${esc(q)} 151”.</p>` : ''}`
+`
         : '<p class="muted req-msg">No card pictures found. Check the spelling, or type the details below.</p>';
     } catch (e) {
       if (seq === reqSeq && $('#reqResults')) $('#reqResults').innerHTML = `<p class="muted req-msg">Card pictures aren’t available right now. You can still type the details below.</p>`;
