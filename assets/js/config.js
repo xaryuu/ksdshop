@@ -4,6 +4,6 @@
 // Both values are public by design: they are in Supabase → Project Settings → API.
 // Never put the "service_role" key here.
 window.KSD_CONFIG = {
-  SUPABASE_URL: '',      // e.g. 'https://abcdefghijkl.supabase.co'
+  SUPABASE_URL: 'https://dxaoosxjhpfwcihtsase.supabase.co',
   SUPABASE_ANON_KEY: '', // the "anon public" key
 };
