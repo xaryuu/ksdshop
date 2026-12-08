@@ -1,6 +1,7 @@
 # Secrets: Gmail App Password and database settings. Never commit.
 api/config.php
 supabase/admins.sql
+supabase/setup-all.sql
 
 # Uploaded product photos (local XAMPP only)
 uploads/cards/*
