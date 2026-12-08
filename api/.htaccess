@@ -1,0 +1,4 @@
+Options -Indexes
+<FilesMatch "^(config|bootstrap|mailer)\.php$|\.log$">
+  Require all denied
+</FilesMatch>

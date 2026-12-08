@@ -1,0 +1,8 @@
+# Uploaded card photos: serve images only, never run scripts.
+Options -Indexes
+<FilesMatch "(?i)\.(php\d?|phtml|phar|pl|py|cgi|sh|asp|aspx|jsp|htaccess)$">
+  Require all denied
+</FilesMatch>
+<FilesMatch "(?i)\.(jpe?g|png|webp|gif)$">
+  Header set X-Content-Type-Options "nosniff"
+</FilesMatch>
