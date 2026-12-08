@@ -5,5 +5,5 @@
 // Never put the "service_role" key here.
 window.KSD_CONFIG = {
   SUPABASE_URL: 'https://dxaoosxjhpfwcihtsase.supabase.co',
-  SUPABASE_ANON_KEY: '', // the "anon public" key
+  SUPABASE_ANON_KEY: 'sb_publishable_b7q3Y7Kipm1fM6gDYetQOA_HgDv-ytq', // publishable (public) key
 };
