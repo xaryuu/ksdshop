@@ -6,6 +6,34 @@ require __DIR__ . '/mailer.php';
 const REQ_CONDITIONS = ['', 'NM', 'LP', 'HP'];
 const REQ_PER_HOUR = 10;
 
+// Public "Wanted" board: open and found requests grouped by card (closed ones are hidden). Only the card, how many people want it and the
+// first name of the newest requester are shown. Contact details, budgets and notes stay private.
+if (action() === 'board') {
+    $rows = db()->query("SELECT product_id, card_name, set_name, card_number, image, tcgdex_id, condition_pref, qty, name, contact, status, created_at
+        FROM card_requests WHERE status IN ('open', 'found') ORDER BY created_at DESC LIMIT 2000")->fetchAll();
+    $groups = [];
+    foreach ($rows as $r) {
+        $key = $r['product_id'] !== null ? 'p' . $r['product_id']
+            : ($r['tcgdex_id'] !== '' ? 't' . $r['tcgdex_id'] : 'n' . mb_strtolower($r['card_name'] . '|' . $r['set_name'] . '|' . $r['card_number']));
+        if (!isset($groups[$key])) {
+            $groups[$key] = ['key' => $key, 'productId' => $r['product_id'] !== null ? (int)$r['product_id'] : null,
+                'cardName' => $r['card_name'], 'setName' => $r['set_name'], 'number' => $r['card_number'],
+                'image' => $r['image'], 'tcgId' => $r['tcgdex_id'], 'firstName' => mb_substr(explode(' ', trim($r['name']))[0], 0, 20),
+                'people' => 0, 'copies' => 0, 'conditions' => [], 'found' => true, 'latest' => $r['created_at'], '_who' => []];
+        }
+        $g = &$groups[$key];
+        if ($r['status'] === 'open') $g['found'] = false; // "found" only once every request for this card is found
+        if ($g['image'] === '' && $r['image'] !== '') $g['image'] = $r['image'];
+        if ($g['tcgId'] === '' && $r['tcgdex_id'] !== '') $g['tcgId'] = $r['tcgdex_id'];
+        if (!isset($g['_who'][$r['contact']])) { $g['_who'][$r['contact']] = 1; $g['people']++; }
+        $g['copies'] += (int)$r['qty'];
+        if ($r['condition_pref'] !== '' && !in_array($r['condition_pref'], $g['conditions'], true)) $g['conditions'][] = $r['condition_pref'];
+        unset($g);
+    }
+    $out = array_map(function ($g) { unset($g['_who']); return $g; }, array_values($groups));
+    json_out(['wanted' => array_slice($out, 0, 500)]);
+}
+
 if (action() !== 'create') throw new ApiError('Unknown action', 404);
 require_post();
 

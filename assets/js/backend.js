@@ -170,10 +170,10 @@
       }
       case 'orders': return rpc('admin_orders', { p_status: q.get('status') || 'open', p_q: q.get('q') || '' });
       case 'order': return rpc('admin_order', { p_id: +q.get('id') });
-      case 'stats': case 'products': case 'sets': case 'carts': case 'customers': case 'requests':
+      case 'stats': case 'products': case 'sets': case 'carts': case 'customers': case 'requests': case 'preorders':
         return rpc('admin_' + action);
       case 'product_quick': case 'product_images': case 'set_save': case 'set_delete': case 'import':
-      case 'order_status': case 'request_status': case 'request_delete':
+      case 'order_status': case 'request_status': case 'request_delete': case 'request_invoice': case 'preorder_invoice': case 'preorder_status':
         return rpc('admin_' + action, { p: b || {} });
     }
     fail('Unknown action', 404);
@@ -195,6 +195,15 @@
         break;
       case 'requests.php':
         if (action === 'create') return rpc('shop_create_request', { p: body || {} });
+        if (action === 'board') return rpc('shop_request_board');
+        break;
+      case 'notifications.php':
+        if (action === 'mine') return rpc('shop_my_notifications');
+        if (action === 'read') return rpc('shop_read_notifications', { p: body || {} });
+        break;
+      case 'preorders.php':
+        if (action === 'mine') return rpc('shop_my_preorders');
+        if (['create', 'cancel', 'pay'].includes(action)) return rpc({ create: 'shop_create_preorder', cancel: 'shop_cancel_preorder', pay: 'shop_pay_preorder' }[action], { p: body || {} });
         break;
       case 'admin.php': return admin(action, q, body);
     }

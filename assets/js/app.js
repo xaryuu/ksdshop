@@ -565,7 +565,7 @@
     openEl.classList.remove('open');
     if (openEl.id === 'filters') openEl.removeAttribute('aria-hidden'); // sidebar stays visible on desktop
     else openEl.setAttribute('aria-hidden', 'true');
-    if (openEl === modal) { modalView = null; modal.classList.remove('narrow'); }
+    if (openEl === modal) { modalView = null; modal.classList.remove('narrow', 'wide'); }
     openEl = null;
     overlay.hidden = true;
     document.body.classList.remove('locked');
@@ -577,12 +577,13 @@
     if (id === 'wishDrawer') renderWishDrawer();
     openLayer($('#' + id));
   }
-  function openModal(view, title, html, { narrow = false } = {}) {
+  function openModal(view, title, html, { narrow = false, wide = false } = {}) {
     const rerender = openEl === modal && modalView === view;
     modalView = view;
     $('#modalTitle').textContent = title;
     $('#modalBody').innerHTML = html;
     modal.classList.toggle('narrow', narrow);
+    modal.classList.toggle('wide', wide);
     if (openEl !== modal) openLayer(modal);
     else if (!rerender) setTimeout(() => (modal.querySelector('[autofocus]') || modal).focus({ preventScroll: true }), 30);
     if (!rerender) $('#modalBody').scrollTop = 0;
@@ -804,6 +805,20 @@
     ['delivered', 'Delivered', 'Enjoy your cards!'],
   ];
   const fmtWhen = s => ts(s).toLocaleString('en-PH', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+  // LBC tracking number the shop entered. LBC has no link that fills the number in, so "Track on LBC" copies it
+  // and opens LBC's tracking page, where the customer pastes it.
+  const LBC_TRACK_URL = 'https://www.lbcexpress.com/track/';
+  const lbcBox = no => `<div class="lbc-box">
+      <span class="lbc-ic">${icon('package')}</span>
+      <div class="lbc-info"><small>LBC tracking number</small><strong>${esc(no)}</strong></div>
+      <div class="lbc-actions">
+        <button type="button" class="btn sm" data-action="copy-lbc" data-no="${esc(no)}">Copy</button>
+        <a class="btn sm primary" href="${LBC_TRACK_URL}" target="_blank" rel="noopener noreferrer" data-action="track-lbc" data-no="${esc(no)}">Track on LBC</a>
+      </div></div>`;
+  async function copyLbc(no, opening = false) {
+    try { await navigator.clipboard.writeText(no); toast(opening ? `Copied ${no}. Paste it on the LBC page.` : `Copied ${no}`); }
+    catch { if (!opening) toast(`Tracking number: ${no}`); }
+  }
   function orderCardHTML(o) {
     const cancelled = o.status === 'cancelled';
     const idx = cancelled ? -1 : STEPS.findIndex(s => s[0] === o.status);
@@ -812,7 +827,7 @@
     return `<div class="order-card">
       <header><div><strong>${esc(o.orderNo)}</strong><div class="muted" style="font-size:13px">Placed ${fmtWhen(o.created)} · ${o.items.reduce((s, i) => s + i.qty, 0)} item(s) · ${peso(o.total)}</div></div>
         <span class="status-pill ${o.status === 'delivered' ? 'delivered' : cancelled ? 'cancelled' : ''}">${label}</span></header>
-      ${o.lbcTracking ? `<p style="font-size:13px;margin:10px 0 0">LBC tracking no.: <strong style="font-family:ui-monospace,monospace">${esc(o.lbcTracking)}</strong></p>` : ''}
+      ${o.lbcTracking && !cancelled ? lbcBox(o.lbcTracking) : ''}
       ${cancelled ? '<p class="error" style="margin-top:10px">This order was cancelled. Contact us if you have questions.</p>' : `
       <ol class="timeline">${STEPS.map(([st, name, desc], i) => {
         const ev = eventFor(st);
@@ -866,9 +881,14 @@
     if (user) {
       openModal('account', 'My account', `
         <p><strong>${esc(user.name)}</strong><br><span class="muted">${esc(user.email)}${user.phone ? ' · ' + esc(user.phone) : ''}</span></p>
+        <div class="acct-notifs-head"><h3 style="font-size:15px;margin:0">Notifications${notifUnread ? ` <span class="nav-badge">${notifUnread}</span>` : ''}</h3>
+          <button class="link-btn" data-action="open-notifs">See all</button></div>
+        <div class="notif-list compact" id="acctNotifs"></div>
         <h3 style="font-size:15px;margin:18px 0 4px">Order history</h3>
         <div id="myOrders"><p class="muted">Loading…</p></div>
         <div style="margin-top:18px"><button class="btn ghost" data-action="logout">Sign out</button></div>`);
+      renderNotifList($('#acctNotifs'), notifs.slice(0, 3), true);
+      refreshNotifs();
       try {
         const { orders } = await api('orders.php?action=mine');
         const box = $('#myOrders');
@@ -913,10 +933,13 @@
   function signedIn(u, greeting) {
     user = u;
     syncNow(); // attach this cart/wishlist to the account so the shop can see who it is
+    refreshPoBadge();
+    refreshNotifs();
     syncAll();
     toast(`${greeting}, ${user.name.split(' ')[0]}!`);
     if (returnToCheckout) { returnToCheckout = false; showCheckout(); }
     else if (returnToTrack !== null) { const no = returnToTrack; returnToTrack = null; showTrack(no); }
+    else if (returnToPreorder !== null) { const no = returnToPreorder; returnToPreorder = null; showPreorder(no ? 'mine' : 'new', no); }
     else showAccount();
   }
 
@@ -989,19 +1012,22 @@
   }
 
   // ---------- "Looking for this card" requests ----------
-  function showRequest(sku) {
+  function showRequest(sku, preset = false) {
     const l = sku ? bySku[sku] : null;
     const already = l && requested.has(l.sku);
     const condOpts = `<option value="">Any condition</option>` + D.CONDITIONS.map(c =>
       `<option value="${c.id}" ${l && !l.sealed && l.condition === c.id ? 'selected' : ''}>${esc(c.label)}</option>`).join('');
-    openModal('request', l ? 'Looking for this card' : 'Request a card', `
+    openModal('request', preset ? 'I want this too' : l ? 'Looking for this card' : 'Request a card', `
       <form class="form request" id="requestForm" data-sku="${l ? l.sku : ''}" novalidate>
         ${l ? `<div class="req-card">${art(l)}<div><strong>${esc(l.name)}</strong>
             <span class="muted">${esc(l.setName)}${l.sealed ? '' : ` · ${esc(l.setCode)} ${esc(numLabel(l))}`}</span>
             ${stockOf(l) > 0 ? `<span class="muted">We have ${stockOf(l)} in stock (${esc(l.sealed ? 'sealed' : l.condition)})</span>` : '<span class="req-sold">Sold out right now</span>'}</div></div>`
           : `<div id="reqFind">
               <label class="field">Find the card
-                <span class="req-search">${icon('search')}<input id="reqQ" type="search" autocomplete="off" value="${esc(state.q)}" placeholder="Search any Pokémon card, e.g. Umbreon ex" autofocus></span></label>
+                <span class="req-find-row">
+                  <span class="req-search">${icon('search')}<input id="reqQ" type="search" autocomplete="off" value="${esc(state.q)}" placeholder="Search any Pokémon card, e.g. Umbreon ex" autofocus></span>
+                  <select id="reqSet" aria-label="Set"><option value="">All sets</option></select>
+                </span></label>
               <div id="reqResults" class="req-results" aria-live="polite"></div>
             </div>
             <div id="reqPicked" class="req-card picked" hidden></div>
@@ -1015,6 +1041,7 @@
             </div>
             <datalist id="reqSets">${SETS.map(x => `<option value="${esc(x.name)}">`).join('')}</datalist>`}
         <p class="form-note">${already ? 'You already asked for this card. Sending again updates your request.' : 'Tell us what you want and we’ll message you when we find it. There’s no charge until you decide to buy.'}</p>
+        <p class="form-note req-public">${icon('flag')}<span>Your request is posted on the public <b>Wanted</b> board with the card and your first name only. Your contact details, budget and note stay private.</span></p>
         <div class="form-row">
           ${l && l.sealed ? '<input type="hidden" name="condition" value="">' : `<label class="field">Condition<select name="condition">${condOpts}</select></label>`}
           <label class="field">Copies<input name="qty" type="number" min="1" max="20" value="1" required></label>
@@ -1027,8 +1054,50 @@
         <label class="field"><span>Note <span class="optional">(optional)</span></span><textarea name="note" rows="2" maxlength="500" placeholder="e.g. Japanese version is fine, need it by June"></textarea></label>
         <p class="error" id="requestError" role="alert"></p>
         <button class="btn primary block" type="submit">${icon('search')}Send request</button>
-      </form>`, { narrow: true });
-    if (!l) reqSearch();
+      </form>`, l ? { narrow: true } : { wide: true });
+    if (!l) { if (!preset) reqSearch(); loadReqSets(); }
+  }
+  // "I want this too" on the Wanted board: the request form with that card already chosen. Sending it adds
+  // the shopper's copies to the card's total on the board.
+  // Signed-in shoppers skip the form: one tap adds 1 copy under their account name and email.
+  let wantedMine = new Set(store.get('wantedMine', [])); // board keys this browser already asked for
+  const markWanted = key => { wantedMine.add(key); store.set('wantedMine', [...wantedMine]); };
+  const wantedKey = (pid, tcgId, name, set, num) => pid ? 'p' + pid : tcgId ? 't' + tcgId
+    : 'n' + `${name}|${set}|${num}`.toLowerCase();
+  async function wantToo(key, btn) {
+    const w = (wantedData || []).find(x => x.key === key); if (!w) return;
+    if (user?.email && user?.name) {
+      if (btn) { btn.disabled = true; btn.textContent = 'Adding…'; }
+      try {
+        await api('requests.php?action=create', { productId: w.productId || null, cardName: w.cardName, setName: w.setName || '',
+          number: w.number || '', imageUrl: w.image || '', tcgId: w.tcgId || '', condition: '', qty: 1, maxPrice: '',
+          name: user.name, contact: user.email, note: '' });
+        markWanted(key);
+        toast(`Added. We’ll email ${user.email} when we find ${w.cardName}.`);
+        await loadWantedStrip();
+        if (modalView === 'wanted') renderWanted();
+      } catch (e) {
+        toast(e.message);
+        if (btn) { btn.disabled = false; btn.innerHTML = `${icon('plus')}I want this too`; }
+      }
+      return;
+    }
+    const l = w.productId ? bySku[w.productId] : null;
+    if (l) { showRequest(l.sku); return; }
+    showRequest(null, true);
+    const form = $('#requestForm'); if (!form) return;
+    if (w.productId) form.dataset.pid = w.productId;
+    if (w.image) form.dataset.imageUrl = w.image;
+    if (w.tcgId) form.dataset.tcgId = w.tcgId;
+    const f = form.elements;
+    f.cardName.value = w.cardName; f.setName.value = w.setName || ''; f.number.value = w.number || '';
+    const box = $('#reqPicked');
+    box.innerHTML = `${w.image ? `<div class="card-photo"><img src="${esc(w.image)}" alt="${esc(w.cardName)}"></div>` : `<div class="card-photo wanted-blank">${icon('search')}</div>`}
+      <div><strong>${esc(w.cardName)}</strong><span class="muted">${esc([w.setName, w.number && '#' + w.number].filter(Boolean).join(' · '))}</span>
+      <span class="req-ok">${icon('check')}${w.copies} cop${w.copies === 1 ? 'y' : 'ies'} wanted so far</span>
+      <button type="button" class="link-btn" data-action="req-unpick">Choose a different card</button></div>`;
+    box.hidden = false; $('#reqFind').hidden = true; $('#reqManual').hidden = true;
+    f.qty.focus(); f.qty.select();
   }
 
   // TCGdex search inside the request form (same card database the shop uses for pictures).
@@ -1038,14 +1107,15 @@
   async function reqSearch() {
     const box = $('#reqResults'), q = ($('#reqQ')?.value || '').trim();
     if (!box) return;
-    if (q.length < 2) { box.innerHTML = '<p class="muted req-msg">Type at least 2 letters to see card pictures.</p>'; return; }
+    const setId = $('#reqSet')?.value || '';
+    if (q.length < 2 && !setId) { box.innerHTML = '<p class="muted req-msg">Type at least 2 letters, or choose a set to see all its cards.</p>'; return; }
     if (!window.TCGdex) { box.innerHTML = ''; return; }
     const seq = ++reqSeq;
     box.innerHTML = '<p class="muted req-msg">Searching cards…</p>';
     try {
-      const all = (await TCGdex.search(q)).filter(c => c.image);
+      const all = (await TCGdex.search(q, setId)).filter(c => c.image);
       if (seq !== reqSeq || !$('#reqResults')) return;
-      const shown = all.slice(0, 500); // the box scrolls and pictures load lazily, so show every match
+      const shown = all; // every match: the box scrolls and pictures load lazily
       reqHits = new Map(shown.map(c => [c.id, c]));
       box.innerHTML = shown.length ? `${all.length > 1 ? `<p class="muted req-msg req-count">${shown.length < all.length ? `Showing ${shown.length} of ${all.length}` : `${all.length} cards found`} · scroll to see them all</p>` : ''}<div class="req-grid">${shown.map(c => `
           <button type="button" class="req-hit" data-action="req-pick" data-tcg="${esc(c.id)}" title="${esc(c.name)} — ${esc(c.setName)} #${esc(c.localId)}">
@@ -1055,6 +1125,14 @@
     } catch (e) {
       if (seq === reqSeq && $('#reqResults')) $('#reqResults').innerHTML = `<p class="muted req-msg">Card pictures aren’t available right now. You can still type the details below.</p>`;
     }
+  }
+  // Fill the Set dropdown from TCGdex (physical TCG sets, newest first).
+  async function loadReqSets() {
+    try {
+      const list = await TCGdex.sets();
+      const sel = $('#reqSet'); if (!sel) return;
+      sel.insertAdjacentHTML('beforeend', list.map(x => `<option value="${esc(x.id)}">${esc(x.name)}</option>`).join(''));
+    } catch { /* search still works without the set list */ }
   }
   function reqPick(id) {
     const c = reqHits.get(id), form = $('#requestForm');
@@ -1073,8 +1151,9 @@
   }
   function reqUnpick() {
     const form = $('#requestForm'); if (!form) return;
-    delete form.dataset.imageUrl; delete form.dataset.tcgId;
+    delete form.dataset.imageUrl; delete form.dataset.tcgId; delete form.dataset.pid;
     $('#reqPicked').hidden = true; $('#reqFind').hidden = false; $('#reqManual').hidden = false;
+    if (!$('#reqResults').innerHTML) reqSearch();
     $('#reqQ').focus();
   }
   async function submitRequest(form) {
@@ -1088,18 +1167,401 @@
     if (!String(fd.name).trim() || !String(fd.contact).trim()) { err.textContent = 'Please enter your name and an email or mobile number so we can reach you.'; return; }
     btn.disabled = true; err.textContent = '';
     try {
-      const r = await api('requests.php?action=create', { ...fd, productId: sku ? +sku : null, imageUrl: form.dataset.imageUrl || '', tcgId: form.dataset.tcgId || '' });
+      const r = await api('requests.php?action=create', { ...fd, productId: sku ? +sku : form.dataset.pid ? +form.dataset.pid : null, imageUrl: form.dataset.imageUrl || '', tcgId: form.dataset.tcgId || '' });
       const pic = sku ? art(bySku[sku]) : form.dataset.imageUrl ? `<div class="card-photo"><img src="${esc(form.dataset.imageUrl)}" alt=""></div>` : '';
       if (sku) { requested.add(sku); store.set('requested', [...requested]); }
+      const pid = sku || form.dataset.pid;
+      markWanted(pid ? 'p' + pid : wantedKey(null, form.dataset.tcgId, String(fd.cardName || '').trim(), String(fd.setName || '').trim(), String(fd.number || '').trim()));
       const contact = String(fd.contact).trim();
       openModal('request-done', 'Request sent', `<div class="verify">
         ${pic ? `<div class="req-done-pic">${pic}<span class="verify-icon sm">${icon('check')}</span></div>` : `<div class="verify-icon">${icon('check')}</div>`}
         <p class="verify-text"><strong>${r.updated ? 'Your request was updated.' : 'Thanks! We’re on the lookout.'}</strong></p>
         <p class="muted">We’ll contact you at <strong>${esc(contact)}</strong> as soon as we find ${sku ? esc(bySku[sku]?.name || 'the card') : esc(fd.cardName)}.</p>
-        <button class="btn primary block" data-action="close-layer">Keep browsing</button></div>`, { narrow: true });
+        <button class="btn primary block" data-action="open-wanted">${icon('flag')}See it on the Wanted board</button>
+        <button class="btn ghost block" data-action="close-layer">Keep browsing</button></div>`, { narrow: true });
+      loadWantedStrip();
       if (sku) renderResults();
     } catch (e) { err.textContent = e.message; btn.disabled = false; }
   }
+
+  // ---------- Public "Wanted" board ----------
+  // Display only: everyone can see which cards shoppers are looking for. Contact details stay private (the server
+  // only sends the card, counts and a first name). Each card has an "I want this too" button (see wantToo).
+  let wantedData = null, wantedQ = '';
+  async function showWanted() {
+    closeMenu();
+    const shell = body => openModal('wanted', 'Wanted cards', `
+      <div class="wanted-head">
+        <p class="muted">Cards our shoppers are looking for right now.</p>
+        <div class="wanted-tools">
+          <span class="req-search">${icon('search')}<input id="wantedQ" type="search" autocomplete="off" placeholder="Filter cards" value="${esc(wantedQ)}"></span>
+        </div>
+      </div>
+      <div id="wantedList">${body}</div>`, { wide: true });
+    if (!wantedData) {
+      shell('<p class="muted req-msg">Loading wanted cards…</p>');
+      try { wantedData = (await api('requests.php?action=board')).wanted || []; }
+      catch (e) { if (modalView === 'wanted') $('#wantedList').innerHTML = `<p class="muted req-msg">${esc(e.message)}</p>`; return; }
+      if (modalView !== 'wanted') return;
+    } else shell('');
+    renderWanted();
+  }
+  const wantedAgo = s => {
+    const d = (Date.now() - new Date(String(s).replace(' ', 'T') + '+08:00')) / 1000;
+    if (!(d >= 0)) return '';
+    if (d < 3600) return 'just now';
+    if (d < 86400) return `${Math.floor(d / 3600)}h ago`;
+    if (d < 86400 * 30) return `${Math.floor(d / 86400)}d ago`;
+    return new Date(String(s).replace(' ', 'T') + '+08:00').toLocaleDateString('en-PH', { month: 'short', day: 'numeric' });
+  };
+  function renderWanted() {
+    const box = $('#wantedList'); if (!box || !wantedData) return;
+    const q = wantedQ.trim().toLowerCase();
+    const list = wantedData.filter(w => !q || `${w.cardName} ${w.setName} ${w.number}`.toLowerCase().includes(q));
+    if (!wantedData.length) { box.innerHTML = `<div class="empty"><h3>No wanted cards yet</h3><p>Cards that shoppers request will show up here.</p></div>`; return; }
+    if (!list.length) { box.innerHTML = `<p class="muted req-msg">No wanted cards match “${esc(wantedQ)}”.</p>`; return; }
+    box.innerHTML = `<p class="muted req-msg">${list.length} card${list.length === 1 ? '' : 's'} wanted</p><div class="wanted-grid">${list.map(w => {
+      const l = w.productId ? bySku[w.productId] : null;
+      const pic = w.image ? `<div class="card-photo"><img src="${esc(w.image.replace(/\/high\.(webp|png|jpg)$/, '/low.$1'))}" alt="" loading="lazy"></div>`
+        : l ? art(l) : `<div class="card-photo wanted-blank">${icon('search')}</div>`;
+      const others = w.people - 1;
+      return `<article class="wanted-card">
+        ${pic}
+        <div class="wanted-body">
+          <strong>${esc(w.cardName)}</strong>
+          <small class="muted">${esc([w.setName, w.number && '#' + w.number].filter(Boolean).join(' · ')) || '&nbsp;'}</small>
+          <span class="wanted-who">${icon('user')}${esc(w.firstName || 'A shopper')}${others > 0 ? ` + ${others} other${others === 1 ? '' : 's'}` : ''}</span>
+          <span class="wanted-tags">${w.found ? `<span class="wanted-found">${icon('check')}Found</span>` : ''}<span>Need ${w.copies}</span>${(w.conditions || []).map(c => `<span>${esc(c)}</span>`).join('')}<span class="muted">${wantedAgo(w.latest)}</span></span>
+          ${wantedMine.has(w.key)
+            ? `<button class="btn sm" disabled>${icon('check')}You want this</button>`
+            : `<button class="btn primary sm" data-action="want-too" data-key="${esc(w.key)}">${icon('plus')}I want this too</button>`}
+        </div>
+      </article>`;
+    }).join('')}</div>`;
+  }
+  // Home page row: the newest wanted cards, so requests show up for everyone without opening the board.
+  async function loadWantedStrip() {
+    const sec = $('#wantedStrip'); if (!sec) return;
+    try { wantedData = (await api('requests.php?action=board')).wanted || []; }
+    catch { sec.hidden = true; return; }
+    renderWantedStrip();
+  }
+  function renderWantedStrip() {
+    const sec = $('#wantedStrip'); if (!sec || !wantedData) return;
+    sec.hidden = !wantedData.length;
+    $('#wantedStripCount').textContent = wantedData.length ? `· ${wantedData.length}` : '';
+    $('#wantedRow').innerHTML = wantedData.slice(0, 12).map((w, i) => {
+      const l = w.productId ? bySku[w.productId] : null;
+      const pic = w.image ? `<img src="${esc(w.image.replace(/\/high\.(webp|png|jpg)$/, '/low.$1'))}" alt="" loading="lazy">`
+        : l && l.image ? `<img src="${esc(l.image)}" alt="" loading="lazy">` : `<span class="wanted-mini-blank">${icon('search')}</span>`;
+      // --i staggers the deal-in, float and shine so the cards move one after another, not all at once.
+      return `<button class="wanted-mini" style="--i:${i}" data-action="open-wanted" title="${esc(w.cardName)}: see the Wanted board">
+        <span class="wanted-mini-art">${pic}</span><strong>${esc(w.cardName)}</strong>
+        <small>${esc(w.firstName || 'A shopper')}${w.people > 1 ? ` + ${w.people - 1}` : ''} · ${wantedAgo(w.latest)}</small></button>`;
+    }).join('');
+  }
+
+  // ---------- Preorders ----------
+  // The customer pastes TCGplayer / eBay listing links with the card name and quantity, and submits. The shop
+  // approves and sends an invoice (status "invoiced"); the customer pays, enters the reference and a delivery
+  // address; the shop confirms and orders the cards. Delivery takes about 2–3 weeks after payment.
+  const PO_DELIVERY = 'Your cards usually arrive about 2–3 weeks after your payment is confirmed, because we order them from TCGplayer or eBay and ship them to the Philippines.';
+  const PO_STATUS = {
+    pending: ['Waiting for approval', 'The shop is checking the listings and prices. You’ll get an invoice here and by email.'],
+    invoiced: ['Invoice ready — please pay', 'Pay using the instructions below, then enter your payment reference and delivery address.'],
+    payment_submitted: ['Payment being checked', 'Thanks! The shop is confirming your payment.'],
+    paid: ['Paid — cards on the way', 'Payment confirmed. We’re ordering your cards now. They usually arrive in about 2–3 weeks.'],
+    shipped: ['Shipped', 'Your cards are on the way by LBC. Use the tracking number below to follow your parcel.'],
+    completed: ['Completed', 'This preorder is complete. Thank you!'],
+    declined: ['Declined', 'The shop couldn’t fill this preorder.'],
+    cancelled: ['Cancelled', 'You cancelled this preorder.'],
+  };
+  const PO_STEPS = ['pending', 'invoiced', 'payment_submitted', 'paid', 'shipped', 'completed'];
+  const PO_STEP_LABEL = { pending: 'Submitted', invoiced: 'Invoice', payment_submitted: 'Payment sent', paid: 'Paid', shipped: 'Shipped', completed: 'Completed' };
+  let poDraft = store.get('poDraft', []).filter(l => l && l.link);   // [{ key, link, cardName, qty }]
+  let poTab = 'new', returnToPreorder = null;
+  const savePoDraft = () => store.set('poDraft', poDraft);
+  // Same rule as the server: TCGplayer or any eBay site. Returns the cleaned link, or '' if it isn't one.
+  function poLink(raw) {
+    let s = String(raw || '').trim();
+    if (!s || /\s/.test(s)) return '';
+    if (!/^https?:\/\//i.test(s)) s = 'https://' + s;
+    try {
+      const h = new URL(s).hostname.toLowerCase();
+      return s.length <= 500 && /(^|\.)(tcgplayer\.com|ebay\.[a-z]{2,3}(\.[a-z]{2})?)$/.test(h) ? s : '';
+    } catch { return ''; }
+  }
+  const poSource = link => { try { return new URL(link).hostname.includes('tcgplayer') ? 'TCGplayer' : 'eBay'; } catch { return 'Link'; } };
+  const poSrcTag = link => `<span class="po-src po-src-${poSource(link).toLowerCase()}">${poSource(link) === 'TCGplayer' ? 'TCG' : 'eBay'}</span>`;
+
+  async function showPreorder(tab = poTab, focusNo = '') {
+    if (!user) {
+      openModal('preorder', 'Preorder', `<div class="verify">
+        <div class="verify-icon">${icon('clock')}</div>
+        <p class="verify-text"><strong>Sign in to preorder</strong></p>
+        <p class="muted">Paste the TCGplayer or eBay link of the card you want and send your preorder. The shop approves it and sends you an invoice to pay. Cards arrive about 2–3 weeks after payment.</p>
+        <button class="btn primary block" data-action="po-login" data-tab="signin" data-po="${esc(focusNo)}">${icon('user')}Sign in</button>
+        <p class="form-note">No account yet? <button type="button" class="link-btn" data-action="po-login" data-tab="register" data-po="${esc(focusNo)}">Create one</button></p>
+      </div>`, { narrow: true });
+      return;
+    }
+    poTab = tab;
+    openModal('preorder', 'Preorder', `
+      <div class="tabs po-tabs" role="tablist">
+        <button role="tab" data-action="po-tab" data-tab="new" aria-selected="${tab === 'new'}">${icon('plus')}New preorder</button>
+        <button role="tab" data-action="po-tab" data-tab="mine" aria-selected="${tab === 'mine'}">${icon('clock')}My preorders<span class="nav-badge" id="poTabBadge" hidden></span></button>
+      </div>
+      <div id="poBody"></div>`, { wide: true });
+    if (tab === 'new') renderPoNew(); else renderPoMine(focusNo);
+    refreshPoBadge();
+  }
+
+  function renderPoNew() {
+    const box = $('#poBody'); if (!box) return;
+    box.innerHTML = `<div class="po-new">
+      <section class="po-find">
+        <ol class="po-how">
+          <li>Find the card on <b>TCGplayer</b> or <b>eBay</b> and copy the link from the address bar.</li>
+          <li>Paste it below with the card name and how many you want, then tap <b>Add</b>. Add as many links as you like.</li>
+          <li>Send your preorder and wait for approval. Nothing to pay until the shop sends your invoice.</li>
+          <li>Pay the invoice and enter your delivery address.</li>
+        </ol>
+        <form class="form po-add" id="poAddForm" novalidate>
+          <label class="field">TCGplayer or eBay link<input name="link" type="url" inputmode="url" autocomplete="off" maxlength="500" placeholder="https://www.tcgplayer.com/product/… or https://www.ebay.com/itm/…" autofocus></label>
+          <div class="form-row">
+            <label class="field">Card name<input name="cardName" maxlength="160" autocomplete="off" placeholder="e.g. Umbreon ex 161/131"></label>
+            <label class="field po-add-qty">Quantity<input name="qty" type="number" min="1" max="20" value="1" inputmode="numeric"></label>
+          </div>
+          <p class="error" id="poAddError" role="alert"></p>
+          <button class="btn block" type="submit">${icon('plus')}Add to preorder</button>
+        </form>
+        <p class="po-eta">${icon('clock')}<span><b>Delivery takes about 2–3 weeks.</b> ${esc(PO_DELIVERY)}</span></p>
+      </section>
+      <aside class="po-side">
+        <h3>Your preorder <span class="muted" id="poCount"></span></h3>
+        <div id="poLines" class="po-lines"></div>
+        <form class="form" id="poForm" novalidate>
+          <label class="field"><span>Note to the shop <span class="optional">(optional)</span></span><textarea name="note" rows="2" maxlength="1000" placeholder="e.g. Japanese version is fine, or any seller with the same card"></textarea></label>
+          <p class="error" id="poError" role="alert"></p>
+          <button class="btn primary block" type="submit" id="poSubmit">${icon('clock')}Send preorder</button>
+          <p class="form-note">Your preorder shows as <b>Waiting for approval</b>. When the shop approves it you’ll get an invoice here and at ${esc(user.email)}.</p>
+        </form>
+      </aside>
+    </div>`;
+    renderPoLines();
+  }
+
+  function poAddLink(form) {
+    const f = form.elements, err = $('#poAddError');
+    const link = poLink(f.link.value), name = f.cardName.value.trim(), qty = Math.round(+f.qty.value || 0);
+    if (!f.link.value.trim()) { err.textContent = 'Paste the TCGplayer or eBay link.'; f.link.focus(); return; }
+    if (!link) { err.textContent = 'Only TCGplayer and eBay links can be preordered. Copy the link from the address bar of the card’s page.'; f.link.focus(); return; }
+    if (!name) { err.textContent = 'Write the card name so we know which card you mean.'; f.cardName.focus(); return; }
+    if (qty < 1 || qty > 20) { err.textContent = 'Quantity must be between 1 and 20.'; f.qty.focus(); return; }
+    const same = poDraft.find(l => l.link === link);
+    if (same) { same.qty = Math.min(20, same.qty + qty); same.cardName = name; }
+    else {
+      if (poDraft.length >= 30) { err.textContent = 'A preorder can have up to 30 links.'; return; }
+      poDraft.push({ key: 'l' + Date.now(), link, cardName: name, qty });
+    }
+    err.textContent = '';
+    savePoDraft(); renderPoLines();
+    form.reset(); f.link.focus();
+    toast(`Added ${name} to your preorder`);
+  }
+
+  function renderPoLines() {
+    const box = $('#poLines'); if (!box) return;
+    const n = poDraft.reduce((a, l) => a + l.qty, 0);
+    $('#poCount').textContent = n ? `(${n} card${n === 1 ? '' : 's'})` : '';
+    $('#poSubmit').disabled = !poDraft.length;
+    box.innerHTML = poDraft.length ? poDraft.map((l, i) => `<div class="po-line">
+        ${poSrcTag(l.link)}
+        <div class="po-line-info"><strong>${esc(l.cardName)}</strong>
+          <a href="${esc(l.link)}" target="_blank" rel="noopener noreferrer">Open ${poSource(l.link)} listing</a>
+          <div class="po-line-ctl">${qtyHTML(i, l.qty, 20, 'po-inc', 'po-dec', 'po')}</div></div>
+        <button type="button" class="icon-btn" data-action="po-remove" data-po="${i}" aria-label="Remove ${esc(l.cardName)}">${icon('trash')}</button>
+      </div>`).join('')
+      : `<div class="po-empty">${icon('link')}<p>Paste a TCGplayer or eBay link on the left and tap Add.</p></div>`;
+  }
+
+  async function submitPreorder(form) {
+    const err = $('#poError'), btn = $('#poSubmit');
+    if (!poDraft.length) { err.textContent = 'Add at least one link to your preorder.'; return; }
+    const fd = Object.fromEntries(new FormData(form));
+    btn.disabled = true; err.textContent = '';
+    try {
+      const r = await api('preorders.php?action=create', {
+        note: fd.note || '',
+        items: poDraft.map(l => ({ link: l.link, cardName: l.cardName, qty: l.qty })),
+      });
+      poDraft = []; savePoDraft();
+      toast(`Preorder ${r.preorder.preorderNo} sent — waiting for approval`);
+      showPreorder('mine', r.preorder.preorderNo);
+    } catch (e) { err.textContent = e.message; btn.disabled = false; }
+  }
+
+  function poCardHTML(o, open) {
+    const found = !!o.requestId; // invoice for a card request the shop found: the card is already in hand
+    let [label, desc] = PO_STATUS[o.status] || [o.status, ''];
+    if (found && o.status === 'invoiced') [label, desc] = ['We found your card — please pay', 'Good news! The card you asked us to find is available and set aside for you. Pay using the instructions below, then enter your payment reference and delivery address.'];
+    if (found && o.status === 'paid') [label, desc] = ['Paid — shipping soon', 'Payment confirmed. We’ll ship your card by LBC soon.'];
+    const eta = found
+      ? `<p class="po-eta">${icon('clock')}<span><b>Ships by LBC</b> as soon as your payment is confirmed.</span></p>`
+      : `<p class="po-eta">${icon('clock')}<span><b>Delivery takes about 2–3 weeks.</b> ${esc(PO_DELIVERY)}</span></p>`;
+    const priced = o.items.some(i => i.unitPrice != null) && !['pending', 'cancelled'].includes(o.status);
+    const step = PO_STEPS.indexOf(o.status);
+    const qty = o.items.reduce((a, i) => a + i.qty, 0);
+    return `<article class="po-card po-${o.status}" id="po-${esc(o.preorderNo)}">
+      <header><div><strong>${esc(o.preorderNo)}</strong><div class="muted" style="font-size:13px">${found ? 'Card request · invoice' : 'Sent'} ${fmtWhen(o.created)} · ${qty} card${qty === 1 ? '' : 's'}${priced ? ' · ' + peso(o.total) : ''}</div></div>
+        <span class="po-pill po-pill-${o.status}">${esc(label)}</span></header>
+      ${step >= 0 ? `<ol class="po-steps">${PO_STEPS.map((st, i) => `<li class="${i < step ? 'done' : i === step ? 'current' : ''}"><span></span>${PO_STEP_LABEL[st]}</li>`).join('')}</ol>` : ''}
+      <p class="po-desc">${esc(desc)}${o.status === 'declined' && o.adminNote ? ` <strong>Reason:</strong> ${esc(o.adminNote)}` : ''}</p>
+      <details ${open ? 'open' : ''}><summary>${priced ? 'Invoice' : 'Cards'} (${o.items.length})</summary>
+        <div class="po-items">${o.items.map(i => `<div class="po-item">
+          ${i.link ? poSrcTag(i.link) : i.image ? `<img src="${esc(i.image.replace(/\/high\.webp$/, '/low.webp'))}" alt="">` : '<span class="po-noimg"></span>'}
+          <div><strong>${esc(i.cardName)}</strong>${i.link
+            ? `<small><a href="${esc(i.link)}" target="_blank" rel="noopener noreferrer">${poSource(i.link)} listing</a></small>`
+            : `<small>${esc([i.setName, i.number && '#' + i.number, i.condition].filter(Boolean).join(' · '))}</small>`}</div>
+          <span class="po-q">× ${i.qty}</span>
+          ${priced ? `<span class="po-amt">${peso((i.unitPrice || 0) * i.qty)}<small>${peso(i.unitPrice || 0)} each</small></span>` : ''}
+        </div>`).join('')}</div>
+        ${priced ? `<div class="po-totals"><div><span>Subtotal</span><span>${peso(o.subtotal)}</span></div>
+          <div><span>LBC shipping</span><span>${o.shipping ? peso(o.shipping) : 'FREE'}</span></div>
+          <div class="grand"><span>Total</span><span>${peso(o.total)}</span></div></div>` : ''}
+        ${o.note ? `<p class="form-note" style="margin-top:8px">Your note: ${esc(o.note)}</p>` : ''}
+      </details>
+      ${o.status === 'invoiced' ? `<div class="po-invoice">
+          <h4>${icon('alert')}How to pay${o.dueDate ? ` <span>· due ${esc(new Date(o.dueDate + 'T00:00:00').toLocaleDateString('en-PH', { month: 'long', day: 'numeric', year: 'numeric' }))}</span>` : ''}</h4>
+          <p class="po-instr">${esc(o.instructions)}</p>
+          ${o.adminNote ? `<p class="po-instr"><strong>Note from the shop:</strong> ${esc(o.adminNote)}</p>` : ''}
+          <form class="form po-pay" data-po-pay="${o.id}" novalidate>
+            <div class="radio-cards">${['GCash', 'Maya', 'Bank Transfer'].map((m, i) => `<label class="radio-card"><input type="radio" name="method" value="${m}" ${i === 0 ? 'checked' : ''}>${m}</label>`).join('')}</div>
+            <label class="field">Payment reference number<input name="reference" required maxlength="100" placeholder="e.g. 1234 567 890123" autocomplete="off"></label>
+            <label class="field">Delivery address<textarea name="address" rows="3" required maxlength="500" autocomplete="street-address" placeholder="House no., street, barangay, city / municipality, province, ZIP code">${esc(o.address || '')}</textarea></label>
+            <label class="field">Mobile number for the courier<input name="phone" type="tel" required autocomplete="tel" placeholder="09XX XXX XXXX" value="${esc(o.phone || user?.phone || '')}"></label>
+            ${eta}
+            <p class="error" role="alert"></p>
+            <button class="btn primary" type="submit">${icon('check')}I’ve paid ${peso(o.total)}</button>
+          </form></div>` : ''}
+      ${o.lbcTracking && ['shipped', 'completed'].includes(o.status) ? lbcBox(o.lbcTracking) : ''}
+      ${o.status === 'payment_submitted' ? `<p class="po-paid-note">${icon('check')}You paid via <strong>${esc(o.paymentMethod)}</strong> · reference <strong>${esc(o.paymentRef)}</strong></p>` : ''}
+      ${o.address && ['payment_submitted', 'paid', 'completed'].includes(o.status) ? `<p class="po-addr"><strong>Deliver to:</strong> ${esc(o.address)}${o.phone ? ` · ${esc(o.phone)}` : ''}</p>` : ''}
+      ${['payment_submitted', 'paid'].includes(o.status) && !found ? `<p class="po-eta">${icon('clock')}<span><b>Expected delivery: about 2–3 weeks</b> after your payment is confirmed${o.paid ? ` (paid ${fmtWhen(o.paid)})` : ''}.</span></p>` : ''}
+      ${['pending', 'invoiced'].includes(o.status) ? `<div class="po-foot"><button class="link-btn" data-action="po-cancel" data-id="${o.id}">Cancel this preorder</button></div>` : ''}
+    </article>`;
+  }
+
+  async function renderPoMine(focusNo = '') {
+    const box = $('#poBody'); if (!box) return;
+    box.innerHTML = '<p class="muted">Loading your preorders…</p>';
+    try {
+      const { preorders } = await api('preorders.php?action=mine');
+      if (!$('#poBody') || poTab !== 'mine') return;
+      const want = String(focusNo || '').toUpperCase();
+      box.innerHTML = preorders.length
+        ? `<div class="po-list">${preorders.map(o => poCardHTML(o, o.preorderNo === want || o.status === 'invoiced')).join('')}</div>`
+        : `<div class="empty-drawer">${icon('clock')}<h3>No preorders yet</h3><p>Paste a TCGplayer or eBay link to send your first preorder.</p>
+            <button class="btn primary" data-action="po-tab" data-tab="new">New preorder</button></div>`;
+      if (want) $(`#po-${CSS.escape(want)}`)?.scrollIntoView({ block: 'nearest' });
+      setPoBadge(preorders.filter(o => o.status === 'invoiced').length);
+    } catch (e) { box.innerHTML = `<p class="error">${esc(e.message)}</p>`; }
+  }
+
+  async function payPreorder(form) {
+    const fd = Object.fromEntries(new FormData(form));
+    const err = form.querySelector('.error'), btn = form.querySelector('button[type="submit"]');
+    if (String(fd.reference || '').trim().length < 4) { err.textContent = 'Enter the payment reference number from your receipt.'; return; }
+    if (String(fd.address || '').trim().length < 10) { err.textContent = 'Enter your full delivery address (house no., street, barangay, city, province).'; form.elements.address.focus(); return; }
+    if (!/^(09|\+639)\d{9}$/.test(String(fd.phone || '').replace(/[\s-]/g, ''))) { err.textContent = 'Enter a valid PH mobile number for the courier (e.g. 0917 123 4567).'; form.elements.phone.focus(); return; }
+    btn.disabled = true; err.textContent = '';
+    try {
+      const r = await api('preorders.php?action=pay', { id: +form.dataset.poPay, method: fd.method, reference: fd.reference, address: fd.address, phone: fd.phone });
+      toast('Payment sent — the shop will confirm it soon');
+      renderPoMine(r.preorder.preorderNo);
+    } catch (e) { err.textContent = e.message; btn.disabled = false; }
+  }
+
+  // Badge on the Preorder menu item: invoices waiting for payment.
+  function setPoBadge(n) {
+    for (const id of ['poBadge', 'poTabBadge']) { const b = $('#' + id); if (b) { b.hidden = !n; b.textContent = n; } }
+  }
+  async function refreshPoBadge() {
+    if (!user) { setPoBadge(0); return; }
+    try { const { preorders } = await api('preorders.php?action=mine'); setPoBadge(preorders.filter(o => o.status === 'invoiced').length); } catch { /* ignore */ }
+  }
+
+  // ---------- Notifications ----------
+  // Made by the database (see api/notifications.php): a card the shopper wants is back in stock, someone else
+  // bought a card they want, or the shop found their card request. Shown under the bell and in My account.
+  let notifs = [], notifUnread = 0, notifSeen = null;
+  const NOTIF_ICON = { in_stock: 'cart', bought: 'alert', found: 'check', shipped: 'package' };
+  function setNotifBadge() {
+    const btn = $('#notifBtn'), b = $('#notifCount');
+    if (btn) btn.hidden = !user;
+    if (b) { b.hidden = !notifUnread; b.textContent = notifUnread > 9 ? '9+' : notifUnread; }
+    if (btn) btn.setAttribute('aria-label', notifUnread ? `Notifications, ${notifUnread} unread` : 'Notifications');
+  }
+  async function refreshNotifs({ announce = false } = {}) {
+    if (!user) { notifs = []; notifUnread = 0; notifSeen = null; setNotifBadge(); return; }
+    try {
+      const r = await api('notifications.php?action=mine');
+      notifs = r.notifications || []; notifUnread = r.unread || 0;
+    } catch { return; }
+    setNotifBadge();
+    // A toast for anything new since the last check (not on the first load of the page).
+    const newest = notifs.find(n => !n.read);
+    const key = newest ? newest.id + '|' + newest.created : '';
+    if (announce && newest && notifSeen !== null && key !== notifSeen) {
+      toast(newest.title, { action: { label: 'View', fn: () => openNotif(newest.id) } });
+    }
+    notifSeen = key;
+    if (modalView === 'notifs') renderNotifList($('#notifList'), notifs);
+    if (modalView === 'account') renderNotifList($('#acctNotifs'), notifs.slice(0, 3), true);
+  }
+  function notifHTML(n) {
+    const pic = n.image ? `<img src="${esc(n.image.replace(/\/high\.(webp|png|jpg)$/, '/low.$1'))}" alt="" loading="lazy">`
+      : `<span class="notif-ic">${icon(NOTIF_ICON[n.kind] || 'bell')}</span>`;
+    return `<button class="notif notif-${esc(n.kind)} ${n.read ? '' : 'unread'}" data-action="notif-open" data-id="${n.id}">
+      ${pic}<span class="notif-text"><strong>${esc(n.title)}</strong><span>${esc(n.body)}</span><small>${fmtWhen(n.created)}</small></span>
+      ${n.read ? '' : '<span class="notif-dot" aria-label="Unread"></span>'}</button>`;
+  }
+  function renderNotifList(box, list, compact = false) {
+    if (!box) return;
+    box.innerHTML = list.length ? list.map(notifHTML).join('')
+      : `<p class="muted notif-empty">${compact ? 'No notifications yet.' : 'Nothing yet. Add cards to your wishlist or request a card, and we’ll tell you here when it’s back in stock, when someone buys it, or when we find it.'}</p>`;
+  }
+  function showNotifications() {
+    closeMenu();
+    openModal('notifs', 'Notifications', `
+      <div class="notif-head"><p class="muted">Cards you want, cards we found for you, and LBC tracking numbers for your parcels.</p>
+        <button class="link-btn" data-action="notif-read-all" ${notifUnread ? '' : 'hidden'}>Mark all as read</button></div>
+      <div class="notif-list" id="notifList"><p class="muted">Loading…</p></div>`, { narrow: true });
+    renderNotifList($('#notifList'), notifs);
+    refreshNotifs();
+  }
+  async function openNotif(id) {
+    const n = notifs.find(x => x.id === +id); if (!n) return;
+    if (!n.read) {
+      n.read = true; notifUnread = Math.max(0, notifUnread - 1); setNotifBadge();
+      api('notifications.php?action=read', { id: n.id }).catch(() => {});
+    }
+    if (n.orderNo) { showTrack(n.orderNo); return; }
+    if (n.preorderNo) { showPreorder('mine', n.preorderNo); return; }
+    if (n.productId) {
+      await loadCatalog({ quiet: true }); // fresh stock before showing the card
+      if (bySku[n.productId]) { showItem(n.productId); return; }
+    }
+    if (n.kind === 'found') { showWanted(); return; }
+    if (modalView === 'notifs') renderNotifList($('#notifList'), notifs);
+  }
+  async function readAllNotifs() {
+    notifs.forEach(n => { n.read = true; }); notifUnread = 0; setNotifBadge();
+    if (modalView === 'notifs') { renderNotifList($('#notifList'), notifs); $('[data-action="notif-read-all"]')?.setAttribute('hidden', ''); }
+    try { await api('notifications.php?action=read', { all: true }); } catch (e) { toast(e.message, { err: true }); }
+  }
+  // Check every minute while the page is open and visible.
+  setInterval(() => { if (user && !document.hidden) refreshNotifs({ announce: true }); }, 60000);
 
   // ---------- toasts ----------
   function toast(msg, { err = false, action = null } = {}) {
@@ -1158,12 +1620,32 @@
         closeLayer({ restore: false });
         state.cat = 'all'; state.illustrator.clear(); state.illustrator.add(b.dataset.name); refresh(); scrollToResults(); break;
       case 'open-track': showTrack(); break;
-      case 'open-account': returnToCheckout = modalView === 'checkout'; returnToTrack = null; showAccount(); break;
+      case 'open-account': returnToCheckout = modalView === 'checkout'; returnToTrack = null; returnToPreorder = null; showAccount(); break;
+      case 'open-preorder': closeMenu(); showPreorder(); break;
+      case 'open-notifs': showNotifications(); break;
+      case 'copy-lbc': copyLbc(b.dataset.no); break;
+      case 'track-lbc': copyLbc(b.dataset.no, true); break; // the link itself opens LBC in a new tab
+      case 'notif-open': openNotif(b.dataset.id); break;
+      case 'notif-read-all': readAllNotifs(); break;
+      case 'open-wanted': showWanted(); loadWantedStrip().then(() => { if (modalView === 'wanted') renderWanted(); }); break;
+      case 'po-login': returnToPreorder = b.dataset.po || ''; showAccount(b.dataset.tab); break;
+      case 'po-tab': showPreorder(b.dataset.tab); break;
+      case 'po-remove': poDraft.splice(+b.dataset.po, 1); savePoDraft(); renderPoLines(); break;
+      case 'po-inc': case 'po-dec': {
+        const l = poDraft[+b.dataset.po]; if (!l) break;
+        l.qty = Math.max(1, Math.min(20, l.qty + (a === 'po-inc' ? 1 : -1))); savePoDraft(); renderPoLines(); break;
+      }
+      case 'po-cancel':
+        if (!confirm('Cancel this preorder?')) break;
+        api('preorders.php?action=cancel', { id: +b.dataset.id })
+          .then(r => { toast(`Preorder ${r.preorder.preorderNo} cancelled`); renderPoMine(); })
+          .catch(err => toast(err.message, { err: true }));
+        break;
       case 'track-login': returnToTrack = b.dataset.order || ''; showAccount(b.dataset.tab); break;
       case 'acct-tab': showAccount(b.dataset.tab); break;
       case 'resend-code': resendCode(); break;
       case 'logout':
-        api('auth.php?action=logout', {}).finally(() => { user = null; syncAll(); closeLayer(); toast('Signed out'); });
+        api('auth.php?action=logout', {}).finally(() => { user = null; setPoBadge(0); refreshNotifs(); syncAll(); closeLayer(); toast('Signed out'); });
         break;
       case 'open-wishlist': openDrawer('wishDrawer'); break;
       case 'open-cart': openDrawer('cartDrawer'); break;
@@ -1192,6 +1674,7 @@
       case 'request-card': showRequest(sku); break;
       case 'req-pick': reqPick(b.dataset.tcg); break;
       case 'req-unpick': reqUnpick(); break;
+      case 'want-too': wantToo(b.dataset.key, b); break;
       case 'add': addToCart(sku); break;
       case 'wish': toggleWish(sku); break;
       case 'qty-inc': setQty(sku, (cart[sku] || 0) + 1); break;
@@ -1219,6 +1702,7 @@
       if (state.min != null && state.max != null && state.min > state.max) [state.min, state.max] = [state.max, state.min];
       refresh();
     } else if (t.id === 'illusSort') { filterIllustratorGrid();
+    } else if (t.id === 'reqSet') { reqSearch();
     } else if (t.id === 'sortSelect') { state.sort = t.value; store.set('sort', state.sort); refresh(); }
   });
 
@@ -1230,10 +1714,15 @@
     else if (f.id === 'registerForm') { e.preventDefault(); doAuth(f, 'register'); }
     else if (f.id === 'verifyForm') { e.preventDefault(); verifyCode(f); }
     else if (f.id === 'requestForm') { e.preventDefault(); submitRequest(f); }
+    else if (f.id === 'poForm') { e.preventDefault(); submitPreorder(f); }
+    else if (f.id === 'poAddForm') { e.preventDefault(); poAddLink(f); }
+    else if (f.dataset.poPay) { e.preventDefault(); payPreorder(f); }
   });
 
   el.search.addEventListener('input', debounce(() => { state.q = el.search.value.trim(); refresh(); }, 160));
+  const wantedFilterSoon = debounce(renderWanted, 120);
   document.addEventListener('input', e => {
+    if (e.target.id === 'wantedQ') { wantedQ = e.target.value; wantedFilterSoon(); }
     if (e.target.classList.contains('code-input')) {
       const v = e.target.value.replace(/\D/g, '').slice(0, 6);
       if (v !== e.target.value) e.target.value = v;
@@ -1283,8 +1772,17 @@
     } catch { /* catalog load will show the error */ }
     await loadCatalog();
     renderCounters();
+    refreshPoBadge();
+    refreshNotifs();
+    loadWantedStrip();
+    const poLink = new URLSearchParams(location.search).get('preorder');
+    if (poLink) showPreorder('mine', poLink);
     if (catalogStatus === 'ready' && (Object.keys(cart).length || wish.size)) syncNow();
   })();
   // Refresh stock quietly when the shopper comes back to the tab
-  document.addEventListener('visibilitychange', () => { if (!document.hidden && catalogStatus === 'ready') loadCatalog({ quiet: true }); });
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) return;
+    if (catalogStatus === 'ready') loadCatalog({ quiet: true });
+    refreshNotifs({ announce: true });
+  });
 })();

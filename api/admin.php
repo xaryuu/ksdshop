@@ -100,6 +100,8 @@ switch (action()) {
             'customers' => (int)$q("SELECT COUNT(*) FROM users WHERE role = 'customer'"),
             'sets' => (int)$q('SELECT COUNT(*) FROM sets'),
             'openRequests' => (int)$q("SELECT COUNT(*) FROM card_requests WHERE status = 'open'"),
+            'preordersToReview' => (int)$q("SELECT COUNT(*) FROM preorders WHERE status IN ('pending','payment_submitted')"),
+            'latestPreorderId' => (int)$q('SELECT COALESCE(MAX(id),0) FROM preorders'),
             'recentOrders' => array_map(fn($o) => order_out($o, false), $recent),
             'mostWanted' => array_map(fn($r) => product_out($r) + ['cartQty' => (int)$r['cart_qty'], 'carts' => (int)$r['carts'], 'wishes' => (int)$r['wishes']], $wanted),
         ]);
@@ -333,10 +335,96 @@ switch (action()) {
             'wanted' => $wanted,
         ]);
 
+    // ---------------- preorders ----------------
+    case 'preorders':
+        $rows = $pdo->query('SELECT * FROM preorders ORDER BY id DESC LIMIT 500')->fetchAll();
+        $def = $pdo->query("SELECT v FROM meta WHERE k = 'po_instructions'")->fetchColumn();
+        json_out(['preorders' => array_map('preorder_out', $rows), 'defaultInstructions' => $def !== false ? $def : '']);
+
+    case 'preorder_invoice':
+        // Approve: set a price for every card, shipping, due date and payment instructions, then email the invoice.
+        require_post();
+        require_once __DIR__ . '/mailer.php';
+        $in = input();
+        $id = (int)($in['id'] ?? 0);
+        $shipRaw = trim((string)($in['shipping'] ?? '0'));
+        if (!is_numeric($shipRaw) || (float)$shipRaw < 0 || (float)$shipRaw > 100000) throw new ApiError('Enter a valid shipping fee (0 for free).');
+        $shipping = round((float)$shipRaw, 2);
+        $due = trim((string)($in['dueDate'] ?? ''));
+        if ($due !== '' && (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $due) || !strtotime($due))) throw new ApiError('Enter a valid due date.');
+        $instructions = trim(mb_substr((string)($in['instructions'] ?? ''), 0, 2000));
+        if ($instructions === '') throw new ApiError('Add payment instructions (e.g. GCash number and account name).');
+        $note = str_in($in, 'note', 1000);
+        $prices = is_array($in['prices'] ?? null) ? $in['prices'] : [];
+
+        $pdo->beginTransaction();
+        $s = $pdo->prepare('SELECT * FROM preorders WHERE id = ? FOR UPDATE');
+        $s->execute([$id]);
+        $o = $s->fetch();
+        if (!$o) { $pdo->rollBack(); throw new ApiError('Preorder not found.', 404); }
+        if (!in_array($o['status'], ['pending', 'invoiced'], true)) { $pdo->rollBack(); throw new ApiError('Only new or invoiced preorders can be priced.', 409); }
+        $items = $pdo->prepare('SELECT id, qty FROM preorder_items WHERE preorder_id = ?');
+        $items->execute([$id]);
+        $subtotal = 0.0;
+        $upd = $pdo->prepare('UPDATE preorder_items SET unit_price = ? WHERE id = ?');
+        foreach ($items->fetchAll() as $it) {
+            $raw = trim((string)($prices[$it['id']] ?? ''));
+            if ($raw === '' || !is_numeric($raw) || (float)$raw <= 0 || (float)$raw > 10000000) { $pdo->rollBack(); throw new ApiError('Enter a price for every card.'); }
+            $price = round((float)$raw, 2);
+            $upd->execute([$price, $it['id']]);
+            $subtotal += $price * (int)$it['qty'];
+        }
+        $pdo->prepare("UPDATE preorders SET status = 'invoiced', subtotal = ?, shipping = ?, total = ?, due_date = ?, instructions = ?, admin_note = ?, invoiced_at = NOW() WHERE id = ?")
+            ->execute([$subtotal, $shipping, $subtotal + $shipping, $due ?: null, $instructions, $note, $id]);
+        $pdo->prepare("REPLACE INTO meta (k, v) VALUES ('po_instructions', ?)")->execute([$instructions]); // remembered as the default for the next invoice
+        $pdo->commit();
+        $s = $pdo->prepare('SELECT * FROM preorders WHERE id = ?');
+        $s->execute([$id]);
+        $po = preorder_out($s->fetch());
+        $emailed = false; $emailError = '';
+        try { send_preorder_invoice($po); $emailed = true; } catch (Throwable $e) { $emailError = $e->getMessage(); }
+        json_out(['preorder' => $po, 'emailed' => $emailed, 'emailError' => $emailError]);
+
+    case 'preorder_status':
+        // paid (payment confirmed), shipped (with the LBC tracking number), completed, declined, or invoiced again when a
+        // payment couldn't be found. Saving "shipped" again just corrects the tracking number.
+        require_post();
+        require_once __DIR__ . '/mailer.php';
+        $in = input();
+        $id = (int)($in['id'] ?? 0);
+        $to = one_of((string)($in['status'] ?? ''), ['paid', 'shipped', 'completed', 'declined', 'invoiced'], 'status');
+        $tracking = str_in($in, 'lbcTracking', 40);
+        if ($to === 'shipped' && $tracking === '') throw new ApiError('Enter the LBC tracking number so the customer can track the parcel.');
+        $note = str_in($in, 'note', 1000);
+        $allowed = ['paid' => ['invoiced', 'payment_submitted'], 'shipped' => ['paid', 'shipped'], 'completed' => ['paid', 'shipped'],
+            'declined' => ['pending', 'invoiced', 'payment_submitted'], 'invoiced' => ['payment_submitted']];
+        $pdo->beginTransaction();
+        $s = $pdo->prepare('SELECT * FROM preorders WHERE id = ? FOR UPDATE');
+        $s->execute([$id]);
+        $o = $s->fetch();
+        if (!$o) { $pdo->rollBack(); throw new ApiError('Preorder not found.', 404); }
+        if (!in_array($o['status'], $allowed[$to], true)) { $pdo->rollBack(); throw new ApiError('That change isn’t possible for this preorder now.', 409); }
+        if ($to === 'declined' && $note === '') { $pdo->rollBack(); throw new ApiError('Tell the customer why the preorder is declined.'); }
+        $sql = "UPDATE preorders SET status = ?, admin_note = IF(? = '', admin_note, ?)" . ($to === 'paid' ? ', paid_at = NOW()' : '')
+            . ($to === 'shipped' ? ', lbc_tracking = ?, shipped_at = COALESCE(shipped_at, NOW())' : '') . ' WHERE id = ?';
+        $pdo->prepare($sql)->execute($to === 'shipped' ? [$to, $note, $note, $tracking, $id] : [$to, $note, $note, $id]);
+        $pdo->commit();
+        $s = $pdo->prepare('SELECT * FROM preorders WHERE id = ?');
+        $s->execute([$id]);
+        $po = preorder_out($s->fetch());
+        $emailed = false;
+        // Shipping isn't emailed: the tracking number shows in the customer's account, with a notification.
+        if ($to !== 'shipped') {
+            try { send_preorder_update($po, $to === 'invoiced' ? 'payment_issue' : $to); $emailed = true; } catch (Throwable $e) { /* status is saved either way */ }
+        }
+        json_out(['preorder' => $po, 'emailed' => $emailed]);
+
     // ---------------- card requests ("Looking for this card") ----------------
     case 'requests':
-        $rows = $pdo->query("SELECT r.*, r.image AS request_image, p.image, p.stock, p.price, p.card_condition, p.printing, p.is_active, s.code AS set_code
+        $rows = $pdo->query("SELECT r.*, r.image AS request_image, p.image, p.stock, p.price, p.card_condition, p.printing, p.is_active, s.code AS set_code,
+                po.id AS po_id, po.preorder_no, po.status AS po_status, po.total AS po_total
             FROM card_requests r LEFT JOIN products p ON p.id = r.product_id LEFT JOIN sets s ON s.id = p.set_id
+            LEFT JOIN preorders po ON po.id = (SELECT MAX(x.id) FROM preorders x WHERE x.request_id = r.id)
             ORDER BY r.status = 'open' DESC, r.created_at DESC LIMIT 1000")->fetchAll();
         json_out(['requests' => array_map(fn($r) => [
             'id' => (int)$r['id'],
@@ -350,7 +438,71 @@ switch (action()) {
                 'image' => $r['image'], 'stock' => (int)$r['stock'], 'price' => (float)$r['price'],
                 'condition' => $r['card_condition'], 'printing' => $r['printing'], 'active' => (bool)$r['is_active'],
             ] : null,
-        ], $rows)]);
+            'invoice' => $r['po_id'] !== null ? ['id' => (int)$r['po_id'], 'no' => $r['preorder_no'], 'status' => $r['po_status'], 'total' => (float)$r['po_total']] : null,
+        ], $rows), 'defaultInstructions' => (string)($pdo->query("SELECT v FROM meta WHERE k = 'po_instructions'")->fetchColumn() ?: '')]);
+
+    case 'request_invoice':
+        // "Mark found" + invoice: the card is available. Creates an invoiced preorder for the shopper (they pay it under
+        // My preorders, with the payment reference and delivery address) and marks the request found.
+        require_post();
+        $in = input();
+        $id = (int)($in['id'] ?? 0);
+        $qty = (int)($in['qty'] ?? 0);
+        if ($qty < 1 || $qty > 20) throw new ApiError('Quantity must be between 1 and 20.');
+        $priceRaw = trim((string)($in['price'] ?? ''));
+        if (!is_numeric($priceRaw) || (float)$priceRaw <= 0 || (float)$priceRaw > 10000000) throw new ApiError('Enter the price for the card.');
+        $price = round((float)$priceRaw, 2);
+        $shipRaw = trim((string)($in['shipping'] ?? '0'));
+        if (!is_numeric($shipRaw) || (float)$shipRaw < 0 || (float)$shipRaw > 100000) throw new ApiError('Enter a valid shipping fee (0 for free).');
+        $shipping = round((float)$shipRaw, 2);
+        $due = trim((string)($in['dueDate'] ?? ''));
+        if ($due !== '' && (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $due) || !strtotime($due))) throw new ApiError('Enter a valid due date.');
+        $instructions = trim(mb_substr((string)($in['instructions'] ?? ''), 0, 2000));
+        if ($instructions === '') throw new ApiError('Add payment instructions (e.g. GCash number and account name).');
+        $note = str_in($in, 'note', 1000);
+
+        $pdo->beginTransaction();
+        $s = $pdo->prepare('SELECT r.*, p.image AS product_image FROM card_requests r LEFT JOIN products p ON p.id = r.product_id WHERE r.id = ? FOR UPDATE');
+        $s->execute([$id]);
+        $r = $s->fetch();
+        if (!$r) { $pdo->rollBack(); throw new ApiError('Request not found.', 404); }
+        $open = $pdo->prepare("SELECT preorder_no FROM preorders WHERE request_id = ? AND status IN ('invoiced','payment_submitted','paid') LIMIT 1");
+        $open->execute([$id]);
+        if ($no = $open->fetchColumn()) { $pdo->rollBack(); throw new ApiError("This request already has invoice $no. Open it under Preorders.", 409); }
+
+        // Whose account the invoice goes to: the request's email, or the account that sent it.
+        $acct = null;
+        if ($r['user_id'] !== null) {
+            $q = $pdo->prepare('SELECT id, email, phone FROM users WHERE id = ?');
+            $q->execute([$r['user_id']]);
+            $acct = $q->fetch() ?: null;
+        }
+        $email = str_contains($r['contact'], '@') ? strtolower($r['contact']) : strtolower((string)($acct['email'] ?? ''));
+        if ($email === '') { $pdo->rollBack(); throw new ApiError('This shopper only left a mobile number and has no shop account, so the invoice has nowhere to show. Text them instead, then use Mark found only.'); }
+        if (!$acct || strtolower($acct['email']) !== $email) {
+            $q = $pdo->prepare('SELECT id, email, phone FROM users WHERE email = ?');
+            $q->execute([$email]);
+            $acct = $q->fetch() ?: null;
+        }
+        $phone = !str_contains($r['contact'], '@') ? $r['contact'] : (string)($acct['phone'] ?? '');
+
+        $no = new_preorder_no($pdo);
+        $pdo->prepare("INSERT INTO preorders (preorder_no, user_id, request_id, name, email, phone, note, status, subtotal, shipping, total, due_date, instructions, admin_note, invoiced_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 'invoiced', ?, ?, ?, ?, ?, ?, NOW())")
+            ->execute([$no, $acct['id'] ?? null, $id, $r['name'], $email, $phone, $r['note'], $price * $qty, $shipping, $price * $qty + $shipping,
+                $due ?: null, $instructions, $note]);
+        $poId = (int)$pdo->lastInsertId();
+        $image = $r['image'] !== '' ? $r['image'] : (string)($r['product_image'] ?? '');
+        $pdo->prepare('INSERT INTO preorder_items (preorder_id, card_name, set_name, card_number, image, tcgdex_id, condition_pref, qty, unit_price) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
+            ->execute([$poId, $r['card_name'], $r['set_name'], $r['card_number'], $image, $r['tcgdex_id'], $r['condition_pref'], $qty, $price]);
+        $pdo->prepare("UPDATE card_requests SET status = 'found' WHERE id = ?")->execute([$id]);
+        $pdo->prepare("REPLACE INTO meta (k, v) VALUES ('po_instructions', ?)")->execute([$instructions]);
+        $pdo->commit();
+
+        // No email: the invoice shows in the shopper's account under My preorders, where they pay and enter their address.
+        $s = $pdo->prepare('SELECT * FROM preorders WHERE id = ?');
+        $s->execute([$poId]);
+        json_out(['preorder' => preorder_out($s->fetch()), 'hasAccount' => $acct !== null]);
 
     case 'request_status':
         require_post();

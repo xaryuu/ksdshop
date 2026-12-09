@@ -311,3 +311,29 @@ table.t { width: 100%; border-collapse: collapse; }
 :focus-visible { outline-color: var(--cyan); }
 @media (prefers-reduced-motion: reduce) { .brand-logo, .side::after { animation: none; } }
 .auth-card { position: relative; overflow: hidden; } .auth-card::before { content: ""; position: absolute; left: 0; right: 0; top: 0; height: 4px; background: var(--neon); }
+
+/* ---------- preorders ---------- */
+.pill.po-pending { background: #fff1d6; color: #8a5300; }
+.pill.po-invoiced { background: #e6eefc; color: #234a9c; }
+.pill.po-payment_submitted { background: #fde7f3; color: #8f1d61; }
+.pill.po-paid { background: #def3f7; color: #11657a; }
+.pill.po-completed { background: #dff3e7; color: #146b3a; }
+.pill.po-shipped { background: #e8e4fb; color: #4b2fa3; }
+.pill.po-declined, .pill.po-cancelled { background: #eceef3; color: #5b6275; }
+.po-thumbs { display: flex; margin-bottom: 3px; }
+.po-thumbs img { width: 26px; aspect-ratio: 63/88; object-fit: cover; border-radius: 3px; border: 1px solid #fff; margin-right: -8px; box-shadow: 0 1px 3px rgba(0,0,0,.2); }
+.po-admin-items { display: flex; flex-direction: column; border-top: 1px solid var(--line); }
+.po-admin-item { display: flex; gap: 10px; align-items: center; padding: 8px 0; border-bottom: 1px solid var(--line); font-size: 13.5px; }
+.po-admin-item .nm { flex: 1; min-width: 0; }
+.po-admin-item .nm small { display: block; color: var(--muted); font-size: 12px; }
+.po-admin-item .num { text-align: right; font-size: 13px; }
+.po-admin-item .nm a { font-weight: 600; }
+.po-src { flex: none; display: grid; place-items: center; width: 40px; height: 40px; border-radius: 8px; font: 800 10.5px/1 system-ui, sans-serif; }
+.po-src-tcgplayer { background: #e3f6fd; color: #0b6f91; border: 1px solid #9fdcf2; }
+.po-src-ebay { background: #fff4dc; color: #8a5a00; border: 1px solid #f2d38b; }
+.po-price { display: flex; flex-direction: column; gap: 2px; font-size: 11px; color: var(--muted); font-weight: 600; }
+.po-price input { width: 96px; padding: 6px 8px; border: 1px solid var(--line); border-radius: 7px; font: inherit; font-size: 14px; text-align: right; }
+.po-price input:focus { outline: 2px solid var(--brand); outline-offset: -1px; }
+.box.form { display: flex; flex-direction: column; gap: 10px; }
+.box.form .btn { justify-content: center; }
+.mono { font-family: ui-monospace, Consolas, monospace; }

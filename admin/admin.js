@@ -130,6 +130,7 @@
     orders: { title: 'Orders', render: renderOrders },
     products: { title: 'Products', render: renderProducts },
     wants: { title: 'Customer Wants', render: renderWants },
+    preorders: { title: 'Preorders', render: renderPreorders },
     requests: { title: 'Card Requests', render: renderRequests },
     customers: { title: 'Customers', render: renderCustomers },
     sets: { title: 'Sets', render: renderSets },
@@ -161,7 +162,7 @@
   window.addEventListener('hashchange', () => { if (me) route(); });
 
   // ---------- polling: new orders & carts show up live ----------
-  let pollTimer = null, lastOrderId = null, lastRequests = null;
+  let pollTimer = null, lastOrderId = null, lastRequests = null, lastPreorderId = null, lastPoReview = null;
   function updateBadges(s) {
     const bo = $('#badgeOrders'); bo.hidden = !s.pending; bo.textContent = s.pending;
     const bc = $('#badgeCarts'); bc.hidden = !s.activeCarts; bc.textContent = s.activeCarts;
@@ -171,6 +172,12 @@
       if (current === 'requests' && $('#modal').hidden) loadRequests();
     }
     lastRequests = s.openRequests;
+    const bp = $('#badgePreorders'); bp.hidden = !s.preordersToReview; bp.textContent = s.preordersToReview || '';
+    if (lastPreorderId !== null && s.latestPreorderId > lastPreorderId) {
+      toast('New preorder received!', { action: { label: 'View', fn: () => { location.hash = '#preorders'; } } });
+    }
+    if (lastPoReview !== null && s.preordersToReview !== lastPoReview && current === 'preorders' && $('#modal').hidden) loadPreorders();
+    lastPreorderId = s.latestPreorderId; lastPoReview = s.preordersToReview;
     if (lastOrderId !== null && s.latestOrderId > lastOrderId) {
       toast('New order received!', { action: { label: 'View', fn: () => { location.hash = '#orders'; } } });
       if (current === 'orders') loadOrders();
@@ -317,7 +324,7 @@
             </div>` : '<p class="muted" style="margin:0;font-size:13px">This order was cancelled and its cards were returned to stock.</p>'}
             <label class="field">Status<select name="status" ${o.status === 'cancelled' ? 'disabled' : ''}>
               ${Object.keys(STATUS).map(k => `<option value="${k}" ${k === o.status ? 'selected' : ''}>${STATUS[k]}</option>`).join('')}</select></label>
-            <label class="field">LBC tracking number<input name="lbcTracking" value="${esc(o.lbcTracking)}" placeholder="Shown to the customer when tracking"></label>
+            <label class="field">LBC tracking number<input name="lbcTracking" value="${esc(o.lbcTracking)}" placeholder="From the LBC receipt / waybill. The customer sees it in their account"></label>
             <label class="field">Note for the timeline (optional)<input name="note" maxlength="255" placeholder="e.g. GCash ref 1234567"></label>
             <p class="error" id="statusError"></p>
             <button class="btn primary" type="submit" ${o.status === 'cancelled' ? 'disabled' : ''}>Save changes</button>
@@ -736,13 +743,166 @@
       }).join('')}</div>` : '<div class="panel"><div class="empty"><h3>No active carts</h3><p>Open the storefront in another tab and add a card to see it appear here.</p></div></div>'}`;
   }
 
+  // ================= PREORDERS =================
+  // pending → (admin prices it) invoiced → (customer pays) payment_submitted → (admin confirms) paid
+  //   → (admin enters the LBC tracking number) shipped → completed
+  const PO_STATUS = { pending: 'Needs approval', invoiced: 'Invoice sent', payment_submitted: 'Payment to check', paid: 'Paid', shipped: 'Shipped', completed: 'Completed', declined: 'Declined', cancelled: 'Cancelled' };
+  const PO_TABS = [['review', 'To review', ['pending', 'payment_submitted']], ['pending', 'Needs approval', ['pending']], ['invoiced', 'Invoice sent', ['invoiced']],
+    ['payment_submitted', 'Payment to check', ['payment_submitted']], ['paid', 'Paid — to ship', ['paid']], ['shipped', 'Shipped', ['shipped']], ['completed', 'Completed', ['completed']],
+    ['closed', 'Declined / cancelled', ['declined', 'cancelled']], ['all', 'All', null]];
+  let poFilter = 'review', poData = [], poDefaultInstr = '';
+  const poPill = st => `<span class="pill po-${st}">${PO_STATUS[st] || esc(st)}</span>`;
+  const poSource = link => { try { return new URL(link).hostname.includes('tcgplayer') ? 'TCGplayer' : 'eBay'; } catch { return 'Link'; } };
+  const poImg = (img, cls = 'sm') => img ? `<a class="req-pic" href="${esc(imgSrc(img))}" target="_blank" rel="noopener" title="Open full picture">${thumb({ image: img, name: '' }, cls)}</a>` : `<span class="thumb ${cls}"></span>`;
+
+  async function renderPreorders() {
+    $('#topActions').innerHTML = `<button class="btn" data-action="reload-view">Refresh</button>`;
+    view().innerHTML = `
+      <p class="muted" style="margin:0 0 14px">Customers paste <b>TCGplayer</b> or <b>eBay</b> links with the card name and quantity. Open a preorder, check each listing, set your price per card, and click <b>Approve &amp; send invoice</b>. When they pay they enter the reference and their delivery address. Confirm the payment, then order the cards. Customers are told delivery takes about 2–3 weeks after payment.</p>
+      <div class="tabs" id="poTabs"></div>
+      <section class="panel"><div id="poTable"><div class="loading">Loading…</div></div></section>`;
+    await loadPreorders();
+  }
+  async function loadPreorders() {
+    const r = await api('admin.php?action=preorders');
+    poData = r.preorders; poDefaultInstr = r.defaultInstructions || '';
+    if (current !== 'preorders' || !$('#poTabs')) return;
+    $('#poTabs').innerHTML = PO_TABS.map(([k, label, sts]) => `<button data-action="po-tab" data-status="${k}" aria-pressed="${poFilter === k}">${label}<span class="n">${sts ? poData.filter(o => sts.includes(o.status)).length : poData.length}</span></button>`).join('');
+    const sts = PO_TABS.find(t => t[0] === poFilter)?.[2];
+    const rows = poData.filter(o => !sts || sts.includes(o.status));
+    $('#poTable').innerHTML = rows.length ? `<div class="table-wrap"><table class="t">
+      <thead><tr><th>Preorder</th><th>Customer</th><th>Cards</th><th>Status</th><th class="num">Total</th></tr></thead>
+      <tbody>${rows.map(o => {
+        const qty = o.items.reduce((a, i) => a + i.qty, 0);
+        return `<tr class="click" data-action="open-preorder" data-id="${o.id}">
+        <td><strong>${esc(o.preorderNo)}</strong><br><small class="muted">${fmtDate(o.created)} · ${ago(o.created)}</small></td>
+        <td>${esc(o.name)}<br><small class="muted">${esc(o.email)}${o.phone ? ' · ' + esc(o.phone) : ''}</small></td>
+        <td><div class="po-thumbs">${o.items.slice(0, 5).map(i => i.image ? `<img src="${esc(imgSrc(i.image, 'low'))}" alt="" loading="lazy">` : '').join('')}</div>
+          <small class="muted">${qty} card${qty === 1 ? '' : 's'} · ${o.items.length} line${o.items.length === 1 ? '' : 's'}</small></td>
+        <td>${poPill(o.status)}${o.status === 'payment_submitted' ? `<br><small class="muted">${esc(o.paymentMethod)} · ${esc(o.paymentRef)}</small>` : ''}</td>
+        <td class="num">${o.total ? `<strong>${peso(o.total)}</strong>` : '<span class="muted">—</span>'}</td></tr>`;
+      }).join('')}</tbody></table></div>`
+      : `<div class="empty"><h3>${poFilter === 'review' ? 'Nothing to review' : 'No preorders here'}</h3><p>New preorders from the shop appear here automatically.</p></div>`;
+  }
+
+  function openPreorder(id) {
+    const o = poData.find(x => x.id === +id); if (!o) return;
+    const editable = ['pending', 'invoiced'].includes(o.status);
+    const due = o.dueDate || new Date(Date.now() + 3 * 864e5).toISOString().slice(0, 10);
+    const qty = o.items.reduce((a, i) => a + i.qty, 0);
+    openModal(`Preorder ${o.preorderNo}`, `
+      <form class="order-grid" id="poInvoiceForm" data-id="${o.id}" novalidate>
+        <div class="stack">
+          <div>${poPill(o.status)} <span class="muted" style="font-size:13px">Sent ${fmtDate(o.created)}</span></div>
+          <dl class="kv">
+            <dt>Customer</dt><dd><strong>${esc(o.name)}</strong></dd>
+            <dt>Email</dt><dd><a href="mailto:${esc(o.email)}">${esc(o.email)}</a></dd>
+            ${o.phone ? `<dt>Mobile</dt><dd><a href="tel:${esc(o.phone)}">${esc(o.phone)}</a></dd>` : ''}
+            <dt>Deliver to</dt><dd>${o.address ? `<span style="white-space:pre-line">${esc(o.address)}</span>` : '<span class="muted">Given when they pay</span>'}</dd>
+            ${o.note ? `<dt>Their note</dt><dd>${esc(o.note)}</dd>` : ''}
+            ${o.lbcTracking ? `<dt>LBC tracking</dt><dd><strong class="mono">${esc(o.lbcTracking)}</strong></dd>` : ''}
+            ${o.paymentRef ? `<dt>Payment</dt><dd><strong>${esc(o.paymentMethod)}</strong> · ref <strong>${esc(o.paymentRef)}</strong></dd>` : ''}
+            ${o.adminNote && !editable ? `<dt>Your note</dt><dd>${esc(o.adminNote)}</dd>` : ''}
+          </dl>
+          <div>
+            <h3 style="font-size:14px;margin-bottom:6px">Cards (${qty})${editable ? ' — set a price for each' : ''}</h3>
+            <div class="po-admin-items">${o.items.map(i => `<div class="po-admin-item">
+              ${i.link ? `<span class="po-src po-src-${poSource(i.link).toLowerCase()}">${poSource(i.link) === 'TCGplayer' ? 'TCG' : 'eBay'}</span>` : poImg(i.image)}
+              <div class="nm"><strong>${i.qty} × ${esc(i.cardName)}</strong>${i.link
+                ? `<small><a href="${esc(i.link)}" target="_blank" rel="noopener noreferrer">Open ${poSource(i.link)} listing ↗</a> <span class="muted" title="${esc(i.link)}">${esc(i.link.replace(/^https?:\/\/(www\.)?/, '').slice(0, 48))}${i.link.length > 56 ? '…' : ''}</span></small>`
+                : `<small>${esc([i.setName, i.number && '#' + i.number].filter(Boolean).join(' · '))}${i.condition ? ` · <b>${esc(i.condition)}</b>` : ''}</small>`}</div>
+              ${editable ? `<label class="po-price"><span>₱ each</span><input name="price_${i.id}" data-po-price="${i.id}" data-qty="${i.qty}" type="number" min="1" step="0.01" inputmode="decimal" required value="${i.unitPrice ?? ''}" placeholder="0.00"></label>`
+                : `<span class="num">${i.unitPrice != null ? `${peso(i.unitPrice * i.qty)}<br><small class="muted">${peso(i.unitPrice)} each</small>` : '—'}</span>`}
+            </div>`).join('')}</div>
+            <div class="totals" id="poTotals"></div>
+          </div>
+        </div>
+        <div class="stack">
+          ${editable ? `<div class="box form">
+            <h3>${o.status === 'pending' ? 'Approve &amp; send invoice' : 'Update invoice'}</h3>
+            <div class="form-grid">
+              <label class="field">LBC shipping (₱)<input name="shipping" type="number" min="0" step="0.01" value="${o.status === 'pending' ? 150 : o.shipping}"></label>
+              <label class="field">Pay by<input name="dueDate" type="date" value="${esc(due)}"></label>
+            </div>
+            <label class="field">Payment instructions <span class="hint">Shown on the invoice. Remembered for next time.</span>
+              <textarea name="instructions" rows="4" required placeholder="GCash: 0917 123 4567 (Juan D.)&#10;BDO: 0012 3456 7890 (KSD Hobby Shop)">${esc(o.instructions || poDefaultInstr)}</textarea></label>
+            <label class="field">Message to the customer <span class="hint">optional</span><textarea name="note" rows="2" maxlength="1000" placeholder="e.g. Price includes the US shipping. Cards arrive about 2–3 weeks after payment.">${esc(o.adminNote)}</textarea></label>
+            <p class="hint" style="margin:0">The invoice already tells the customer to enter a delivery address and that delivery takes about 2–3 weeks after payment.</p>
+            <p class="error" id="poError"></p>
+            <button class="btn primary" type="submit">${icon('check')}${o.status === 'pending' ? 'Approve &amp; send invoice' : 'Save &amp; resend invoice'}</button>
+            <button class="btn danger" type="button" data-action="po-status" data-id="${o.id}" data-status="declined">Decline preorder</button>
+          </div>` : ''}
+          ${o.status === 'payment_submitted' ? `<div class="box form"><h3>Check the payment</h3>
+            <p style="margin:0">${esc(o.name)} says they paid <strong>${peso(o.total)}</strong> via <strong>${esc(o.paymentMethod)}</strong>.<br>Reference: <strong class="mono">${esc(o.paymentRef)}</strong></p>
+            ${o.address ? `<p style="margin:0;white-space:pre-line"><strong>Deliver to:</strong> ${esc(o.address)}${o.phone ? `\n${esc(o.phone)}` : ''}</p>` : ''}
+            <button class="btn primary" type="button" data-action="po-status" data-id="${o.id}" data-status="paid">${icon('check')}Payment received — mark paid</button>
+            <button class="btn" type="button" data-action="po-status" data-id="${o.id}" data-status="invoiced">Payment not found — ask again</button>
+            <button class="btn danger" type="button" data-action="po-status" data-id="${o.id}" data-status="declined">Decline preorder</button></div>` : ''}
+          ${o.status === 'paid' ? `<div class="box form"><h3>Paid ${o.paid ? `<small class="muted">${fmtDate(o.paid)}</small>` : ''}</h3>
+            <p class="muted" style="margin:0">${o.requestId ? 'Pack the card and send it by LBC.' : 'Order the cards from the listings above. The customer expects them in about 2–3 weeks.'}
+              When you send it, enter the LBC tracking number. The customer sees it in their account and gets a notification.</p>
+            <label class="field">LBC tracking number<input id="poTracking" maxlength="40" autocomplete="off" placeholder="From the LBC receipt / waybill"></label>
+            <button class="btn primary" type="button" data-action="po-status" data-id="${o.id}" data-status="shipped">${icon('check')}Mark shipped</button>
+            <button class="btn" type="button" data-action="po-status" data-id="${o.id}" data-status="completed">Mark completed (picked up)</button></div>` : ''}
+          ${o.status === 'shipped' ? `<div class="box form"><h3>Shipped ${o.shipped ? `<small class="muted">${fmtDate(o.shipped)}</small>` : ''}</h3>
+            <label class="field">LBC tracking number <span class="hint">Change it if you made a mistake. The customer is notified again.</span>
+              <input id="poTracking" maxlength="40" autocomplete="off" value="${esc(o.lbcTracking)}"></label>
+            <button class="btn" type="button" data-action="po-status" data-id="${o.id}" data-status="shipped">Save tracking number</button>
+            <p class="muted" style="margin:0">When the customer has received the parcel, mark the preorder completed.</p>
+            <button class="btn primary" type="button" data-action="po-status" data-id="${o.id}" data-status="completed">${icon('check')}Mark completed</button></div>` : ''}
+          ${['completed', 'declined', 'cancelled'].includes(o.status) ? `<div class="box"><h3>${PO_STATUS[o.status]}</h3><p class="muted" style="margin:0">${o.status === 'cancelled' ? 'The customer cancelled this preorder.' : o.status === 'declined' ? 'The customer was told: ' + esc(o.adminNote) : 'Nothing left to do.'}</p></div>` : ''}
+          ${o.invoiced ? `<p class="muted" style="font-size:12.5px;margin:0">Invoice sent ${fmtDate(o.invoiced)}${o.dueDate ? ` · due ${esc(o.dueDate)}` : ''}</p>` : ''}
+        </div>
+      </form>`);
+    poTotals();
+  }
+  function poTotals() {
+    const f = $('#poInvoiceForm'), box = $('#poTotals'); if (!f || !box) return;
+    const o = poData.find(x => x.id === +f.dataset.id); if (!o) return;
+    const inputs = $$('[data-po-price]', f);
+    const sub = inputs.length ? inputs.reduce((a, i) => a + (+i.value || 0) * +i.dataset.qty, 0) : o.subtotal;
+    const ship = f.elements.shipping ? (+f.elements.shipping.value || 0) : o.shipping;
+    box.innerHTML = `<div><span>Subtotal</span><span>${peso(sub)}</span></div><div><span>LBC shipping</span><span>${ship ? peso(ship) : 'FREE'}</span></div>
+      <div class="grand"><span>Total</span><span>${peso(sub + ship)}</span></div>`;
+  }
+  async function sendInvoice(f) {
+    const prices = {};
+    for (const i of $$('[data-po-price]', f)) prices[i.dataset.poPrice] = i.value;
+    if (Object.values(prices).some(v => !(+v > 0))) { $('#poError').textContent = 'Enter a price for every card.'; return; }
+    const btn = f.querySelector('button[type="submit"]');
+    await withBusy(btn, async () => {
+      const r = await api('admin.php?action=preorder_invoice', { body: { id: +f.dataset.id, prices, shipping: f.elements.shipping.value,
+        dueDate: f.elements.dueDate.value, instructions: f.elements.instructions.value, note: f.elements.note.value } });
+      toast(r.emailed ? `Invoice sent to ${r.preorder.email}` : 'Invoice saved. The customer sees it in the shop (email not sent' + (r.emailError ? ': ' + r.emailError : '') + ').', { err: !r.emailed && !!r.emailError });
+      await loadPreorders(); openPreorder(r.preorder.id);
+      api('admin.php?action=stats').then(updateBadges).catch(() => {});
+    });
+  }
+  async function setPreorderStatus(id, status) {
+    let note = '';
+    if (status === 'declined') { note = prompt('Why can’t you fill this preorder? (sent to the customer)') || ''; if (!note.trim()) return; }
+    if (status === 'invoiced') { note = prompt('What should the customer check? (sent to them)', 'We couldn’t find a payment with that reference.') || ''; if (!note.trim()) return; }
+    if (status === 'paid' && !confirm('Confirm you received this payment?')) return;
+    const lbcTracking = ($('#poTracking')?.value || '').trim();
+    if (status === 'shipped' && !lbcTracking) { toast('Enter the LBC tracking number first.', { err: true }); $('#poTracking')?.focus(); return; }
+    const r = await api('admin.php?action=preorder_status', { body: { id: +id, status, note, lbcTracking } });
+    toast({ paid: 'Marked as paid', shipped: 'Marked shipped · the customer can see the tracking number', completed: 'Preorder completed', declined: 'Preorder declined', invoiced: 'Customer asked to check the payment' }[status] + (r.emailed ? ' · customer emailed' : ''));
+    await loadPreorders(); openPreorder(r.preorder.id);
+    api('admin.php?action=stats').then(updateBadges).catch(() => {});
+  }
+
+  document.addEventListener('input', e => {
+    if (e.target.closest('#poInvoiceForm') && (e.target.matches('[data-po-price]') || e.target.name === 'shipping')) poTotals();
+    if (e.target.closest('#reqInvoiceForm') && ['price', 'qty', 'shipping'].includes(e.target.name)) reqInvTotals();
+  });
+
   // ================= CARD REQUESTS =================
   const REQ_STATUS = { open: 'Looking', found: 'Found', closed: 'Closed' };
   let reqFilter = 'open', reqData = [];
   async function renderRequests() {
     $('#topActions').innerHTML = `<button class="btn" data-action="reload-view">Refresh</button>`;
     view().innerHTML = `
-      <p class="muted" style="margin:0 0 14px">Shoppers ask for cards you don’t have (or don’t have enough of) with the <b>Looking for this</b> button. Contact them when you find one, then mark it <b>Found</b>.</p>
+      <p class="muted" style="margin:0 0 14px">Shoppers ask for cards you don’t have (or don’t have enough of) with the <b>Looking for this</b> button. When you find one, click <b>Mark found</b> to put an invoice for it in their account under <b>My preorders</b> (they pay there and enter their delivery address), or just mark it found and contact them yourself. Open requests also show on the shop’s public <b>Wanted</b> board (card and first name only). Marking one Found or Closed takes it off the board.</p>
       <div class="tabs" id="reqTabs"></div>
       <div id="reqTop"></div>
       <section class="panel"><div id="reqTable"><div class="loading">Loading…</div></div></section>`;
@@ -750,7 +910,8 @@
   }
   const reqKey = r => r.productId ? 'p' + r.productId : 'n' + (r.cardName + '|' + r.setName).toLowerCase();
   async function loadRequests() {
-    reqData = (await api('admin.php?action=requests')).requests;
+    const rr = await api('admin.php?action=requests');
+    reqData = rr.requests; if (rr.defaultInstructions) poDefaultInstr = rr.defaultInstructions;
     if (current !== 'requests' || !$('#reqTabs')) return;
     const n = k => k === 'all' ? reqData.length : reqData.filter(r => r.status === k).length;
     $('#reqTabs').innerHTML = [...Object.keys(REQ_STATUS), 'all'].map(k =>
@@ -791,7 +952,8 @@
         <td>${fmtDate(r.created)}<br><small class="muted">${ago(r.created)}</small></td>
         <td><span class="pill req-${r.status}">${REQ_STATUS[r.status]}</span></td>
         <td><div class="row-actions">
-          ${r.status === 'open' ? `<button class="btn sm primary" data-action="req-status" data-id="${r.id}" data-status="found">Mark found</button>
+          ${r.invoice ? `<a class="btn sm" href="#preorders" title="${esc(PO_STATUS[r.invoice.status] || r.invoice.status)}">Invoice ${esc(r.invoice.no)} · ${esc(PO_STATUS[r.invoice.status] || r.invoice.status)}</a>` : ''}
+          ${r.status === 'open' ? `<button class="btn sm primary" data-action="req-found" data-id="${r.id}">Mark found</button>
             <button class="btn sm" data-action="req-status" data-id="${r.id}" data-status="closed">Close</button>`
             : `<button class="btn sm" data-action="req-status" data-id="${r.id}" data-status="open">Reopen</button>`}
           ${r.productId ? `<button class="icon-btn" data-action="edit-product" data-id="${r.productId}" aria-label="Edit listing" title="Edit listing">${icon('edit')}</button>`
@@ -799,6 +961,65 @@
           <button class="icon-btn danger" data-action="req-delete" data-id="${r.id}" aria-label="Delete request" title="Delete">${icon('trash')}</button></div></td></tr>`;
       }).join('')}</tbody></table></div>`
       : `<div class="empty"><h3>${reqFilter === 'open' ? 'No open requests' : 'Nothing here'}</h3><p>When a shopper taps <b>Looking for this</b> on a sold-out card, or requests a card you don’t list, it shows up here.</p></div>`;
+  }
+
+  // "Mark found": the card is available. Send the shopper an invoice (it shows in their shop account under My preorders),
+  // or just mark it found when you'll contact them yourself.
+  function openFoundInvoice(id) {
+    const r = reqData.find(x => x.id === +id); if (!r) return;
+    const L = r.listing, isEmail = r.contact.includes('@');
+    const due = new Date(Date.now() + 3 * 864e5).toISOString().slice(0, 10);
+    const img = (L && L.image) || r.requestImage;
+    openModal('Card found — send invoice', `
+      <form class="form" id="reqInvoiceForm" data-id="${r.id}" novalidate>
+        <div class="po-admin-item" style="border:0;padding-top:0">
+          ${img ? thumb({ image: img, name: r.cardName }, 'sm') : '<span class="thumb sm"></span>'}
+          <div class="nm"><strong>${esc(r.cardName)}</strong><small>${esc([r.setName, r.number && '#' + r.number].filter(Boolean).join(' · '))}
+            · wants ${r.qty} × ${esc(r.condition || 'any condition')}${r.maxPrice ? ` · budget ${peso(r.maxPrice)} each` : ''}</small>
+            <small>For <b>${esc(r.name)}</b> · ${esc(r.contact)}</small></div>
+        </div>
+        ${isEmail ? '' : `<p class="hint" style="margin:0">This shopper left a mobile number. The invoice can only go to their shop account if they sent the request while signed in. If not, text them and use <b>Mark found only</b>.</p>`}
+        <div class="form-grid">
+          <label class="field">Price each (₱)<input name="price" type="number" min="1" step="0.01" inputmode="decimal" required value="${L && L.price ? L.price : ''}" placeholder="0.00"></label>
+          <label class="field">Quantity<input name="qty" type="number" min="1" max="20" required value="${Math.min(20, r.qty)}"></label>
+          <label class="field">LBC shipping (₱)<input name="shipping" type="number" min="0" step="0.01" value="150"></label>
+          <label class="field">Pay by<input name="dueDate" type="date" value="${due}"></label>
+        </div>
+        <label class="field">Payment instructions <span class="hint">Shown on the invoice. Remembered for next time.</span>
+          <textarea name="instructions" rows="4" required placeholder="GCash: 0917 123 4567 (Juan D.)&#10;BDO: 0012 3456 7890 (KSD Hobby Shop)">${esc(poDefaultInstr)}</textarea></label>
+        <label class="field">Message to the customer <span class="hint">optional</span><textarea name="note" rows="2" maxlength="1000" placeholder="e.g. Near mint, Japanese version. We’ll hold it for you until the due date."></textarea></label>
+        <div class="totals" id="reqInvTotals"></div>
+        <p class="hint" style="margin:0">No email is sent. The invoice appears in the customer’s account under <b>My preorders</b> (with a badge on the Preorder menu), where they pay, enter the payment reference and their delivery address. You confirm it under <b>Preorders</b>.</p>
+        <p class="error" id="reqInvError"></p>
+        <div class="row-actions" style="justify-content:flex-start">
+          <button class="btn primary" type="submit">${icon('check')}Mark found &amp; send invoice</button>
+          <button class="btn" type="button" data-action="req-status" data-id="${r.id}" data-status="found">Mark found only</button>
+        </div>
+      </form>`);
+    reqInvTotals();
+  }
+  function reqInvTotals() {
+    const f = $('#reqInvoiceForm'), box = $('#reqInvTotals'); if (!f || !box) return;
+    const sub = (+f.elements.price.value || 0) * (+f.elements.qty.value || 0), ship = +f.elements.shipping.value || 0;
+    box.innerHTML = `<div><span>Subtotal</span><span>${peso(sub)}</span></div><div><span>LBC shipping</span><span>${ship ? peso(ship) : 'FREE'}</span></div>
+      <div class="grand"><span>Total</span><span>${peso(sub + ship)}</span></div>`;
+  }
+  async function sendRequestInvoice(f) {
+    const err = $('#reqInvError'), el = f.elements;
+    if (!(+el.price.value > 0)) { err.textContent = 'Enter the price for the card.'; el.price.focus(); return; }
+    if (!(+el.qty.value >= 1 && +el.qty.value <= 20)) { err.textContent = 'Quantity must be between 1 and 20.'; el.qty.focus(); return; }
+    if (!el.instructions.value.trim()) { err.textContent = 'Add payment instructions (e.g. GCash number and account name).'; el.instructions.focus(); return; }
+    err.textContent = '';
+    await withBusy(f.querySelector('button[type="submit"]'), async () => {
+      try {
+        const r = await api('admin.php?action=request_invoice', { body: { id: +f.dataset.id, price: el.price.value, qty: el.qty.value,
+          shipping: el.shipping.value, dueDate: el.dueDate.value, instructions: el.instructions.value, note: el.note.value } });
+        closeModal();
+        toast(r.hasAccount ? `Invoice ${r.preorder.preorderNo} is now in ${r.preorder.name}’s My preorders`
+          : `Invoice ${r.preorder.preorderNo} saved. ${r.preorder.name} has no account yet. It appears once they sign up with ${r.preorder.email}`);
+        await loadRequests(); api('admin.php?action=stats').then(updateBadges).catch(() => {});
+      } catch (e) { err.textContent = e.message; }
+    });
   }
 
   // ================= CUSTOMERS =================
@@ -858,6 +1079,9 @@
         case 'import-sample': await importCatalog(true); break;
         case 'open-order': await openOrder(id); break;
         case 'req-tab': reqFilter = b.dataset.status; await loadRequests(); break;
+        case 'po-tab': poFilter = b.dataset.status; await loadPreorders(); break;
+        case 'open-preorder': openPreorder(id); break;
+        case 'po-status': await setPreorderStatus(id, b.dataset.status); break;
         case 'req-add': {
           // Open "Add card" already filled from TCGdex (when the shopper picked a card), or with the name typed in.
           const r = reqData.find(x => x.id === +id); if (!r) break;
@@ -868,8 +1092,10 @@
           if (r.condition && f.elements.condition) f.elements.condition.value = r.condition;
           break;
         }
+        case 'req-found': openFoundInvoice(id); break;
         case 'req-status': {
           b.disabled = true;
+          if (b.closest('#reqInvoiceForm')) closeModal();
           await api('admin.php?action=request_status', { body: { id: +id, status: b.dataset.status } });
           toast({ found: 'Marked as found', closed: 'Request closed', open: 'Request reopened' }[b.dataset.status]);
           await loadRequests(); api('admin.php?action=stats').then(updateBadges).catch(() => {}); break;
@@ -949,6 +1175,10 @@
         me = r.user; toast('Admin account created. Welcome!'); startApp();
       } else if (f.id === 'productForm') {
         await submitProduct(f, e.submitter?.name === 'again');
+      } else if (f.id === 'reqInvoiceForm') {
+        await sendRequestInvoice(f);
+      } else if (f.id === 'poInvoiceForm') {
+        await sendInvoice(f);
       } else if (f.id === 'statusForm') {
         await saveStatus(f);
       } else if (f.id === 'setForm') {

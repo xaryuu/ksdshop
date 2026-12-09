@@ -133,7 +133,7 @@ function db(): PDO
 
 function migrate(PDO $pdo): void
 {
-    $version = 5;
+    $version = 10;
     $pdo->exec('CREATE TABLE IF NOT EXISTS meta (k VARCHAR(40) PRIMARY KEY, v VARCHAR(255) NOT NULL) ENGINE=InnoDB');
     $cur = (int)($pdo->query("SELECT v FROM meta WHERE k = 'schema_version'")->fetchColumn() ?: 0);
     if ($cur >= $version) return;
@@ -288,6 +288,176 @@ function migrate(PDO $pdo): void
     $pdo->exec("ALTER TABLE card_requests ADD COLUMN IF NOT EXISTS image VARCHAR(255) NOT NULL DEFAULT '' AFTER card_number");
     $pdo->exec("ALTER TABLE card_requests ADD COLUMN IF NOT EXISTS tcgdex_id VARCHAR(40) NOT NULL DEFAULT '' AFTER image");
 
+    $pdo->exec('ALTER TABLE meta MODIFY v TEXT NOT NULL'); // long settings, e.g. preorder payment instructions
+    // v6: preorders. The customer picks cards; the admin prices them and sends an invoice; the customer pays.
+    $pdo->exec("CREATE TABLE IF NOT EXISTS preorders (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        preorder_no VARCHAR(20) NOT NULL UNIQUE,
+        user_id INT NOT NULL,
+        name VARCHAR(120) NOT NULL,
+        email VARCHAR(190) NOT NULL,
+        phone VARCHAR(20) NOT NULL DEFAULT '',
+        note VARCHAR(1000) NOT NULL DEFAULT '',
+        status ENUM('pending','invoiced','payment_submitted','paid','completed','declined','cancelled') NOT NULL DEFAULT 'pending',
+        subtotal DECIMAL(12,2) NOT NULL DEFAULT 0,
+        shipping DECIMAL(10,2) NOT NULL DEFAULT 0,
+        total DECIMAL(12,2) NOT NULL DEFAULT 0,
+        due_date DATE NULL,
+        instructions TEXT NULL,
+        admin_note VARCHAR(1000) NOT NULL DEFAULT '',
+        payment_method VARCHAR(40) NOT NULL DEFAULT '',
+        payment_ref VARCHAR(100) NOT NULL DEFAULT '',
+        invoiced_at DATETIME NULL,
+        paid_at DATETIME NULL,
+        created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+        INDEX idx_po_status (status, created_at),
+        INDEX idx_po_user (user_id)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+    $pdo->exec("CREATE TABLE IF NOT EXISTS preorder_items (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        preorder_id INT NOT NULL,
+        card_name VARCHAR(160) NOT NULL,
+        set_name VARCHAR(120) NOT NULL DEFAULT '',
+        card_number VARCHAR(20) NOT NULL DEFAULT '',
+        image VARCHAR(255) NOT NULL DEFAULT '',
+        tcgdex_id VARCHAR(40) NOT NULL DEFAULT '',
+        condition_pref VARCHAR(10) NOT NULL DEFAULT 'NM',
+        qty INT NOT NULL DEFAULT 1,
+        unit_price DECIMAL(10,2) NULL,
+        INDEX idx_poi_po (preorder_id),
+        CONSTRAINT fk_poi_po FOREIGN KEY (preorder_id) REFERENCES preorders (id) ON DELETE CASCADE
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+
+    // v7: preorders come from TCGplayer / eBay links; the customer gives a delivery address when paying.
+    $pdo->exec("ALTER TABLE preorder_items ADD COLUMN IF NOT EXISTS link VARCHAR(500) NOT NULL DEFAULT '' AFTER card_name");
+    $pdo->exec("ALTER TABLE preorders ADD COLUMN IF NOT EXISTS address VARCHAR(500) NOT NULL DEFAULT '' AFTER phone");
+
+    // v8: a found card request can be invoiced. It becomes a preorder linked to the request; a shopper without an
+    // account yet has user_id NULL until they sign in with the same email (then it is theirs).
+    $pdo->exec('ALTER TABLE preorders MODIFY user_id INT NULL');
+    $pdo->exec('ALTER TABLE preorders ADD COLUMN IF NOT EXISTS request_id INT NULL AFTER user_id');
+
+    // v9: customer notifications, shown in their account (bell in the header). Made by database triggers so every
+    // way stock or a request changes is covered: admin edits, imports, orders, cancellations.
+    //   in_stock: a card someone wants (wishlist, cart or open request) is back in stock
+    //   bought:   someone else bought a card they want ("only N left" / "sold out")
+    //   found:    the shop marked their card request found (with the invoice number when there is one)
+    $pdo->exec("CREATE TABLE IF NOT EXISTS notifications (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        user_id INT NOT NULL,
+        kind VARCHAR(20) NOT NULL,
+        title VARCHAR(200) NOT NULL,
+        body VARCHAR(500) NOT NULL DEFAULT '',
+        product_id INT NULL,
+        request_id INT NULL,
+        preorder_no VARCHAR(20) NOT NULL DEFAULT '',
+        image VARCHAR(255) NOT NULL DEFAULT '',
+        read_at DATETIME NULL,
+        created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        INDEX idx_notif_user (user_id, read_at, id),
+        CONSTRAINT fk_notif_user FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+    // Everyone signed in who wants product p_pid, except p_exclude (the buyer). One unread notice per card and kind:
+    // a newer event refreshes it instead of piling up. Errors are swallowed so a notice can never block an order.
+    $wanters = "SELECT v.user_id AS uid FROM visitor_items vi JOIN visitors v ON v.id = vi.visitor_id WHERE vi.product_id = p_pid AND v.user_id IS NOT NULL
+        UNION SELECT COALESCE(r.user_id, (SELECT u.id FROM users u WHERE u.email = r.contact LIMIT 1)) FROM card_requests r WHERE r.product_id = p_pid AND r.status = 'open'";
+    $pdo->exec('DROP PROCEDURE IF EXISTS ksd_notify_product');
+    $pdo->exec("CREATE PROCEDURE ksd_notify_product(IN p_kind VARCHAR(20), IN p_pid INT, IN p_exclude INT, IN p_title VARCHAR(200), IN p_body VARCHAR(500), IN p_image VARCHAR(255))
+    BEGIN
+        DECLARE EXIT HANDLER FOR SQLEXCEPTION BEGIN END;
+        UPDATE notifications n JOIN ($wanters) rc ON rc.uid = n.user_id
+           SET n.title = p_title, n.body = p_body, n.image = p_image, n.created_at = NOW()
+         WHERE n.read_at IS NULL AND n.kind COLLATE utf8mb4_bin = p_kind COLLATE utf8mb4_bin AND n.product_id = p_pid AND (p_exclude IS NULL OR n.user_id <> p_exclude);
+        INSERT INTO notifications (user_id, kind, title, body, product_id, image)
+        SELECT DISTINCT rc.uid, p_kind, p_title, p_body, p_pid, p_image FROM ($wanters) rc
+         WHERE rc.uid IS NOT NULL AND (p_exclude IS NULL OR rc.uid <> p_exclude)
+           AND NOT EXISTS (SELECT 1 FROM notifications n WHERE n.user_id = rc.uid AND n.read_at IS NULL AND n.kind COLLATE utf8mb4_bin = p_kind COLLATE utf8mb4_bin AND n.product_id = p_pid);
+    END");
+    $pdo->exec('DROP TRIGGER IF EXISTS ksd_products_notify');
+    $pdo->exec("CREATE TRIGGER ksd_products_notify AFTER UPDATE ON products FOR EACH ROW
+    BEGIN
+        IF NEW.stock > 0 AND NEW.is_active AND (OLD.stock = 0 OR NOT OLD.is_active) THEN
+            CALL ksd_notify_product('in_stock', NEW.id, NULL, LEFT(CONCAT(NEW.name, ' is back in stock'), 200),
+                CONCAT(NEW.stock, ' available now. Grab it before it’s gone!'), COALESCE(NEW.image, ''));
+        END IF;
+    END");
+    $pdo->exec('DROP TRIGGER IF EXISTS ksd_order_items_notify');
+    $pdo->exec("CREATE TRIGGER ksd_order_items_notify AFTER INSERT ON order_items FOR EACH ROW
+    BEGIN
+        DECLARE v_left INT;
+        IF NEW.product_id IS NOT NULL THEN
+            SET v_left = (SELECT stock FROM products WHERE id = NEW.product_id) - NEW.qty; -- stock is lowered right after this row
+            CALL ksd_notify_product('bought', NEW.product_id, (SELECT user_id FROM orders WHERE id = NEW.order_id),
+                LEFT(CONCAT('Someone just bought ', NEW.name), 200),
+                IF(v_left <= 0, 'It just sold out. Tap “Looking for this” and we’ll try to find you another copy.',
+                   CONCAT('Only ', v_left, ' left in stock. Get yours before it’s gone!')), COALESCE(NEW.image, ''));
+        END IF;
+    END");
+    $pdo->exec('DROP PROCEDURE IF EXISTS ksd_notify_found');
+    $pdo->exec("CREATE PROCEDURE ksd_notify_found(IN p_rid INT)
+    BEGIN
+        DECLARE v_uid INT; DECLARE v_no VARCHAR(20); DECLARE v_card VARCHAR(160); DECLARE v_img VARCHAR(255);
+        DECLARE EXIT HANDLER FOR SQLEXCEPTION BEGIN END;
+        SET v_uid = (SELECT COALESCE(r.user_id, (SELECT u.id FROM users u WHERE u.email = r.contact LIMIT 1)) FROM card_requests r WHERE r.id = p_rid);
+        IF v_uid IS NOT NULL THEN
+            SET v_no = COALESCE((SELECT preorder_no FROM preorders WHERE request_id = p_rid ORDER BY id DESC LIMIT 1), '');
+            SET v_card = (SELECT card_name FROM card_requests WHERE id = p_rid);
+            SET v_img = (SELECT COALESCE(NULLIF(r.image, ''), p.image, '') FROM card_requests r LEFT JOIN products p ON p.id = r.product_id WHERE r.id = p_rid);
+            INSERT INTO notifications (user_id, kind, title, body, request_id, product_id, preorder_no, image)
+            VALUES (v_uid, 'found', LEFT(CONCAT('We found ', v_card, '!'), 200),
+                IF(v_no <> '', CONCAT('Your invoice ', v_no, ' is ready under My preorders. Pay it and enter your delivery address.'),
+                   'The card you asked us to find is available. We’ll contact you about it soon.'),
+                p_rid, (SELECT product_id FROM card_requests WHERE id = p_rid), v_no, COALESCE(v_img, ''));
+        END IF;
+    END");
+    $pdo->exec('DROP TRIGGER IF EXISTS ksd_requests_notify');
+    $pdo->exec("CREATE TRIGGER ksd_requests_notify AFTER UPDATE ON card_requests FOR EACH ROW
+    BEGIN
+        IF NEW.status = 'found' AND OLD.status <> 'found' THEN CALL ksd_notify_found(NEW.id); END IF;
+    END");
+
+    // v10: LBC tracking for preorders (new "shipped" step: paid → shipped → completed), and a "shipped" notification
+    // with the tracking number whenever the shop adds or changes one on an order or a preorder.
+    $pdo->exec("ALTER TABLE preorders MODIFY status ENUM('pending','invoiced','payment_submitted','paid','shipped','completed','declined','cancelled') NOT NULL DEFAULT 'pending'");
+    $pdo->exec("ALTER TABLE preorders ADD COLUMN IF NOT EXISTS lbc_tracking VARCHAR(40) NOT NULL DEFAULT '' AFTER payment_ref");
+    $pdo->exec('ALTER TABLE preorders ADD COLUMN IF NOT EXISTS shipped_at DATETIME NULL AFTER paid_at');
+    $pdo->exec("ALTER TABLE notifications ADD COLUMN IF NOT EXISTS order_no VARCHAR(16) NOT NULL DEFAULT '' AFTER preorder_no");
+    // One notice per order/preorder: a corrected tracking number refreshes the unread one.
+    $pdo->exec('DROP PROCEDURE IF EXISTS ksd_notify_shipped');
+    $pdo->exec("CREATE PROCEDURE ksd_notify_shipped(IN p_uid INT, IN p_order_no VARCHAR(16), IN p_preorder_no VARCHAR(20), IN p_title VARCHAR(200), IN p_body VARCHAR(500), IN p_image VARCHAR(255))
+    BEGIN
+        DECLARE EXIT HANDLER FOR SQLEXCEPTION BEGIN END;
+        IF p_uid IS NOT NULL THEN
+            UPDATE notifications SET title = p_title, body = p_body, image = p_image, created_at = NOW()
+             WHERE user_id = p_uid AND read_at IS NULL AND kind = 'shipped'
+               AND order_no COLLATE utf8mb4_bin = p_order_no COLLATE utf8mb4_bin AND preorder_no COLLATE utf8mb4_bin = p_preorder_no COLLATE utf8mb4_bin;
+            IF ROW_COUNT() = 0 THEN
+                INSERT INTO notifications (user_id, kind, title, body, order_no, preorder_no, image) VALUES (p_uid, 'shipped', p_title, p_body, p_order_no, p_preorder_no, p_image);
+            END IF;
+        END IF;
+    END");
+    $pdo->exec('DROP TRIGGER IF EXISTS ksd_orders_notify');
+    $pdo->exec("CREATE TRIGGER ksd_orders_notify AFTER UPDATE ON orders FOR EACH ROW
+    BEGIN
+        IF NEW.lbc_tracking <> '' AND NEW.lbc_tracking <> OLD.lbc_tracking AND NEW.status <> 'cancelled' THEN
+            CALL ksd_notify_shipped(
+                COALESCE(NEW.user_id, (SELECT u.id FROM users u WHERE u.email = NEW.email AND u.email_verified_at IS NOT NULL LIMIT 1)),
+                NEW.order_no, '', CONCAT('Order ', NEW.order_no, ' is on the way'),
+                CONCAT('Shipped by LBC. Tracking number: ', NEW.lbc_tracking, '. Tap to see it and track your parcel.'),
+                COALESCE((SELECT image FROM order_items WHERE order_id = NEW.id ORDER BY id LIMIT 1), ''));
+        END IF;
+    END");
+    $pdo->exec('DROP TRIGGER IF EXISTS ksd_preorders_notify');
+    $pdo->exec("CREATE TRIGGER ksd_preorders_notify AFTER UPDATE ON preorders FOR EACH ROW
+    BEGIN
+        IF NEW.lbc_tracking <> '' AND NEW.lbc_tracking <> OLD.lbc_tracking AND NEW.status IN ('shipped', 'completed') THEN
+            CALL ksd_notify_shipped(NEW.user_id, '', NEW.preorder_no, CONCAT('Preorder ', NEW.preorder_no, ' is on the way'),
+                CONCAT('Shipped by LBC. Tracking number: ', NEW.lbc_tracking, '. Tap to see it and track your parcel.'),
+                COALESCE((SELECT image FROM preorder_items WHERE preorder_id = NEW.id AND image <> '' ORDER BY id LIMIT 1), ''));
+        END IF;
+    END");
+
     $pdo->prepare("REPLACE INTO meta (k, v) VALUES ('schema_version', ?)")->execute([(string)$version]);
 }
 
@@ -302,7 +472,65 @@ function tcgdex_image(string $url): ?string
     return $url;
 }
 
+/** A TCGplayer or eBay listing link for a preorder line. Adds https:// when the customer left it off. */
+function listing_link(string $url): string
+{
+    $url = trim($url);
+    if ($url === '') throw new ApiError('Paste the TCGplayer or eBay link for every card.');
+    if (!preg_match('~^https?://~i', $url)) $url = 'https://' . $url;
+    if (strlen($url) > 500 || preg_match('/\s/', $url) || !filter_var($url, FILTER_VALIDATE_URL)) {
+        throw new ApiError('One of the links doesn’t look right. Copy it from the address bar of the TCGplayer or eBay page.');
+    }
+    $host = strtolower((string)parse_url($url, PHP_URL_HOST));
+    if (!preg_match('/(^|\.)(tcgplayer\.com|ebay\.[a-z]{2,3}(\.[a-z]{2})?)$/', $host)) throw new ApiError('Only TCGplayer and eBay links can be preordered.');
+    return $url;
+}
+
+/** Preorders are bought from TCGplayer / eBay after payment, so delivery takes a while. Shown to customers. */
+const PO_DELIVERY_NOTE = 'Your cards usually arrive about 2–3 weeks after your payment is confirmed, because we order them from TCGplayer or eBay and ship them to the Philippines.';
+
 // ---------- shared shapes ----------
+const PO_PAYMENT_METHODS = ['GCash', 'Maya', 'Bank Transfer'];
+
+function new_preorder_no(PDO $pdo): string
+{
+    $chk = $pdo->prepare('SELECT 1 FROM preorders WHERE preorder_no = ?');
+    do {
+        $no = 'PO-' . strtoupper(substr(str_pad(base_convert(bin2hex(random_bytes(5)), 16, 36), 7, '0', STR_PAD_LEFT), 0, 7));
+        $chk->execute([$no]);
+    } while ($chk->fetchColumn());
+    return $no;
+}
+
+function preorder_out(array $o): array
+{
+    $s = db()->prepare('SELECT * FROM preorder_items WHERE preorder_id = ? ORDER BY id');
+    $s->execute([$o['id']]);
+    return [
+        'id' => (int)$o['id'], 'preorderNo' => $o['preorder_no'], 'userId' => $o['user_id'] !== null ? (int)$o['user_id'] : null,
+        'requestId' => ($o['request_id'] ?? null) !== null ? (int)$o['request_id'] : null,
+        'name' => $o['name'], 'email' => $o['email'], 'phone' => $o['phone'], 'address' => $o['address'] ?? '', 'note' => $o['note'],
+        'status' => $o['status'], 'subtotal' => (float)$o['subtotal'], 'shipping' => (float)$o['shipping'], 'total' => (float)$o['total'],
+        'dueDate' => $o['due_date'] ?? '', 'instructions' => $o['instructions'] ?? '', 'adminNote' => $o['admin_note'],
+        'paymentMethod' => $o['payment_method'], 'paymentRef' => $o['payment_ref'], 'lbcTracking' => $o['lbc_tracking'] ?? '',
+        'created' => $o['created_at'], 'updated' => $o['updated_at'], 'invoiced' => $o['invoiced_at'], 'paid' => $o['paid_at'], 'shipped' => $o['shipped_at'] ?? null,
+        'items' => array_map(fn($i) => [
+            'id' => (int)$i['id'], 'cardName' => $i['card_name'], 'link' => $i['link'] ?? '', 'setName' => $i['set_name'], 'number' => $i['card_number'],
+            'image' => $i['image'], 'tcgId' => $i['tcgdex_id'], 'condition' => $i['condition_pref'], 'qty' => (int)$i['qty'],
+            'unitPrice' => $i['unit_price'] !== null ? (float)$i['unit_price'] : null,
+        ], $s->fetchAll()),
+    ];
+}
+
+/** Link to the shop's "My preorders" screen, for emails. */
+function shop_url(string $query = ''): string
+{
+    $host = $_SERVER['HTTP_HOST'] ?? 'localhost';
+    $https = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off');
+    $base = rtrim(str_replace(chr(92), '/', dirname(dirname($_SERVER['SCRIPT_NAME'] ?? '/api/x.php'))), '/');
+    return ($https ? 'https' : 'http') . "://$host$base/" . ($query !== '' ? "?$query" : '');
+}
+
 const PRODUCT_SELECT = 'SELECT p.*, s.name AS set_name, s.code AS set_code, s.total AS set_total, s.release_date
     FROM products p LEFT JOIN sets s ON s.id = p.set_id';
 
